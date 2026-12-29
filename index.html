@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en-GB">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Legacy Buyers</title>
+<meta name="description" content="Private workspace for finding and following up buyers of long-established businesses.">
+<meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#f7f4ee">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%23f7f4ee'/%3E%3Cpath d='M32 50c0-12 0-22 0-32' stroke='%236b4f2a' stroke-width='3' stroke-linecap='round'/%3E%3Cpath d='M32 30c-8 0-13-5-13-12 7 0 13 5 13 12zM32 24c8 0 13-5 13-12-7 0-13 5-13 12zM32 40c-7 0-11-4-11-10 6 0 11 4 11 10zM32 36c7 0 11-4 11-10-6 0-11 4-11 10z' fill='%239a7b3c'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M16 27V8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M16 16c-5 0-8-3-8-8 4.5 0 8 3 8 8zM16 12c5 0 8-3 8-8-4.5 0-8 3-8 8zM16 22c-4.5 0-7-2.5-7-6.5 4 0 7 2.5 7 6.5zM16 19.5c4.5 0 7-2.5 7-6.5-4 0-7 2.5-7 6.5z" fill="currentColor" opacity=".85"/></svg></span>
+    <div>
+      <h1>Legacy Buyers</h1>
+      <p class="sub">For legacy businesses</p>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span id="savestate" class="savestate" aria-live="polite"></span>
+    <button id="btn-lock" class="quiet" hidden>Lock</button>
+  </div>
+</header>
+
+<main id="app" class="app" tabindex="-1"></main>
+
+<nav class="tabs" id="tabs" aria-label="Sections" hidden>
+  <button data-view="today"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 3v2.5M12 18.5V21M3 12h2.5M18.5 12H21M5.6 5.6l1.8 1.8M16.6 16.6l1.8 1.8M5.6 18.4l1.8-1.8M16.6 7.4l1.8-1.8"/></svg><span>Today</span></button>
+  <button data-view="pipeline"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>Pipeline</span></button>
+  <button data-view="prospects"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6"/><path d="M15 15l5 5"/></svg><span>Prospects</span></button>
+  <button data-view="inbox"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13l2.5-7h11L20 13v5.5H4z"/><path d="M4 13h5l1.5 2.5h3L15 13h5"/></svg><span>Sign-ups</span><i id="inbox-n" class="badge" hidden></i></button>
+</nav>
+
+<div id="player" class="player" hidden role="region" aria-label="Listening">
+  <button id="pl-toggle" class="pl-btn" aria-label="Pause"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z"/></svg></button>
+  <div class="pl-mid">
+    <span id="pl-title" class="pl-title"></span>
+    <button id="pl-voice" class="pl-voice" aria-haspopup="true" aria-expanded="false">Voice</button>
+  </div>
+  <button id="pl-rate" class="pl-rate" aria-label="Reading speed">1×</button>
+  <button id="pl-close" class="pl-btn" aria-label="Stop listening"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+  <div id="voicemenu" class="voicemenu" hidden role="menu" aria-label="Choose a voice"></div>
+</div>
+
+<dialog id="dlg" class="dlg"><form method="dialog" id="dlgform"></form></dialog>
+<div id="toast" class="toast" role="status" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
