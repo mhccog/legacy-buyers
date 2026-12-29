@@ -1,4 +1,4 @@
-/* Public buyer sign-up. Sends the form to the write-only inbox on the sync Worker. Nothing is read back. */
+/* Public enquiry page (was the buyer sign-up before 29 Dec 2026). Sends the form to the write-only inbox on the sync Worker. Nothing is read back. */
 'use strict';
 const LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
 const SYNC_URL = LOCAL ? 'http://127.0.0.1:8797' : 'https://wealth-trade-map-sync.carplay.workers.dev';
@@ -60,8 +60,9 @@ form.addEventListener('submit', async e => {
   e.preventDefault();
   const fd = new FormData(form);
   const body = {};
-  for (const k of ['name', 'email', 'phone', 'background', 'trades', 'budget', 'locations', 'funding', 'role', 'plans', 'website_confirm']) body[k] = String(fd.get(k) || '').trim();
+  for (const k of ['kind', 'name', 'email', 'phone', 'background', 'trades', 'budget', 'locations', 'plans', 'website_confirm']) body[k] = String(fd.get(k) || '').trim();
   body.consent = form.consent.checked;
+  if (!body.kind) body.kind = 'other';
   err.textContent = '';
   if (body.name.length < 2) { err.textContent = 'Please add your name.'; form.name.focus(); return; }
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(body.email)) { err.textContent = 'Please check your email address.'; form.email.focus(); return; }
@@ -70,10 +71,10 @@ form.addEventListener('submit', async e => {
   try {
     const r = await fetch(SYNC_URL + '/intake', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
     if (r.ok) { form.hidden = true; $('#sudone').hidden = false; window.scrollTo(0, 0); return; }
-    if (r.status === 429) err.textContent = 'Too many sign-ups from here today. Please try again tomorrow.';
-    else if (r.status === 503) err.textContent = 'Sign-ups are paused for now. Please try again later.';
+    if (r.status === 429) err.textContent = 'Too many enquiries from here today. Please try again tomorrow.';
+    else if (r.status === 503) err.textContent = 'Enquiries are paused for now. Please try again later.';
     else if (r.status === 400) err.textContent = 'Please check your name, email and the consent box.';
     else err.textContent = 'Something went wrong. Please try again.';
   } catch (x) { err.textContent = 'Could not send. Please check your connection and try again.'; }
-  btn.disabled = false; btn.textContent = 'Send my details';
+  btn.disabled = false; btn.textContent = 'Send my enquiry';
 });

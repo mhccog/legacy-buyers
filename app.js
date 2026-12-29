@@ -1,226 +1,114 @@
-/* Legacy Buyers: private workspace for the buyer side of legacy-business matchmaking.
-   Shares the Wealth Trade Map's private buyer document (sync Worker, KV key "buyers"). Every read and write needs the passphrase.
-   The seller list (map document) is only ever read. Sign-ups wait in a separate inbox until approved here. */
+/* The Seekers' Cabinet: the other side of The Curiosity Atlas. Quests (what someone is hunting for or wants to experience),
+   seekers, patrons and commissioners, gatherings with their guest mix, unlikely pairings, commissions with the fee noted,
+   and enquiries from the public enquiry page.
+   Private data lives in the "cabinet" document on the sync Worker, shared with the atlas field notes. Every read and write needs the passphrase.
+   The older buyer document is never written by this app; if it holds anything, it is shown read-only under More. */
 'use strict';
 const LOCAL = /^(localhost|127\.0\.0\.1)$/.test(location.hostname);
 const SYNC_URL = LOCAL ? 'http://127.0.0.1:8797' : 'https://wealth-trade-map-sync.carplay.workers.dev';
-const MAP_BASE = LOCAL ? '/wealth-trade-map/repo/' : 'https://mhccog.github.io/wealth-trade-map/';
-const MAP_URL = 'https://mhccog.github.io/wealth-trade-map/';
-const SIGNUP_URL = new URL('signup/', location.href.split('#')[0].split('?')[0]).href;
-const LS = { key: 'wtm:key', buyers: 'lb:buyers', sellers: 'lb:sellers' };   // same passphrase slot as the map, so unlocking one unlocks both on this device
+const PREVIEW = new URLSearchParams(location.search).has('preview') || /\.pages\.dev$/.test(location.hostname);
+const ATLAS_URL = 'https://mhccog.github.io/wealth-trade-map/';
+const ENQUIRY_URL = new URL('signup/', location.href.split('#')[0].split('?')[0]).href;
+const LS = { key: 'wtm:key', cab: 'ca:cabinet', tried: 'sc:tried', old: 'lb:buyers' };
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const uid = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
+const uid = p => p + Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
 const nowIso = () => new Date().toISOString();
 const KEY = () => { try { return localStorage.getItem(LS.key) || ''; } catch (e) { return ''; } };
-
-const DEFAULT_STAGES = [{ id: 'shortlisted', name: 'Shortlisted' }, { id: 'fee', name: 'Fee agreed' }, { id: 'nda', name: 'Confidentiality agreement' }, { id: 'introduced', name: 'Introduced' }, { id: 'closed', name: 'Closed' }];
-const emptyBuyers = () => ({ buyers: [], deals: [], stages: DEFAULT_STAGES.map(s => ({ ...s })), sale: {}, summaries: {} });
-// Keep every top-level key and every buyer field as stored, so fields used by the map's Buyers tab are never dropped.
-function normBuyers(d) {
-  const e = emptyBuyers(); d = d && typeof d === 'object' ? d : {};
-  return { ...d, buyers: Array.isArray(d.buyers) ? d.buyers : [], deals: Array.isArray(d.deals) ? d.deals : [], stages: Array.isArray(d.stages) && d.stages.length ? d.stages : e.stages, sale: d.sale && typeof d.sale === 'object' ? d.sale : {}, summaries: d.summaries && typeof d.summaries === 'object' ? d.summaries : {} };
-}
-
-const ST = {
-  data: null, rev: 0, dirty: false, loaded: false, loading: false, conflict: null, state: '', unlocked: false,
-  view: 'today', open: null, prospect: null, filter: 'all', q: '', pq: '',
-  sellers: null, cats: [], inds: [], subs: {}, prospects: null, inbox: null, inboxErr: '',
-};
-const PIPE = [['prospect', 'Prospect'], ['contacted', 'Contacted'], ['talking', 'Talking'], ['qualified', 'Qualified'], ['active', 'Active']];
-const pipeName = s => (PIPE.find(p => p[0] === s) || PIPE[0])[1];
-const statusOf = b => (PIPE.some(p => p[0] === b.status) && b.status ? b.status : 'prospect');
-const buyerBy = id => ST.data && ST.data.buyers.find(b => b.id === id);
-const TRI_LABEL = { '': 'Not known yet', yes: 'Yes', no: 'No', maybe: 'Maybe' };
-const ROLE_LABEL = { '': 'Not known yet', operator: 'Would run it', investor: 'Investor', both: 'Either' };
-const FUND_LABEL = { '': '', self: 'Own money', investors: 'Investors', loan: 'A loan', mixed: 'A mix' };
-const gbp = n => n == null || n === '' ? '' : '£' + Number(n).toLocaleString('en-GB');
-function budgetText(b) {
-  if (b.budgetMin != null && b.budgetMax != null) return gbp(b.budgetMin) + ' to ' + gbp(b.budgetMax);
-  if (b.budgetMax != null) return 'Up to ' + gbp(b.budgetMax);
-  if (b.budgetMin != null) return 'From ' + gbp(b.budgetMin);
-  return b.budgetText || '';
-}
-function parseMoney(s) { s = String(s || '').trim().toLowerCase().replace(/[£,\s]/g, ''); if (!s) return null; const m = s.match(/^(\d+(?:\.\d+)?)(k|m)?$/); if (!m) return NaN; return Math.round(+m[1] * (m[2] === 'k' ? 1e3 : m[2] === 'm' ? 1e6 : 1)); }
 const todayStr = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
-function fmtDay(s) { if (!s) return ''; const d = new Date(s + 'T12:00:00'); return isNaN(d) ? s : d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }); }
-function fmtWhen(iso) { const d = new Date(iso); return isNaN(d) ? '' : d.toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }); }
-function addDays(n) { const d = new Date(); d.setDate(d.getDate() + n); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function fmtDay(s) { if (!s) return ''; const d = new Date(s + 'T12:00:00'); return isNaN(d) ? s : d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: s.slice(0, 4) === todayStr().slice(0, 4) ? undefined : 'numeric' }); }
 
-/* ---------------- trades & matching (same rules as the map's Buyers tab) ---------------- */
-const businesses = () => (ST.sellers && ST.sellers.businesses) || [];
-const cat = id => ST.cats.find(c => c.id === id) || { id, name: id };
-const indOfBiz = b => ST.subs[b.sub] || '';
-const indById = id => ST.inds.find(i => i.id === id);
-function tradeName(t) { if (t.kind === 'cat') return cat(t.id).name; const i = indById(t.id); return i ? i.title : t.id; }
-function buyerTradesText(b) { const t = (b.trades || []).map(tradeName).join(', '); return t || b.tradesText || ''; }
-const REGIONS = {
-  Scotland: ['scotland', 'edinburgh', 'glasgow', 'aberdeen', 'dundee', 'inverness', 'perth', 'stirling', 'st andrews', 'ayr', 'highlands'],
-  Wales: ['wales', 'cardiff', 'swansea', 'newport'],
-  'Northern Ireland': ['northern ireland', 'belfast'],
-  London: ['london'],
-  'South East': ['south east', 'brighton', 'oxford', 'guildford', 'canterbury', 'windsor', 'reading', 'tunbridge wells', 'henley'],
-  'South West': ['south west', 'bristol', 'bath', 'exeter', 'plymouth', 'salisbury', 'cheltenham', 'gloucester', 'cornwall', 'devon'],
-  'East of England': ['east of england', 'east anglia', 'cambridge', 'norwich', 'ipswich', 'colchester'],
-  Midlands: ['midlands', 'birmingham', 'nottingham', 'leicester', 'coventry', 'worcester', 'stratford', 'derby', 'northampton'],
-  'North West': ['north west', 'manchester', 'liverpool', 'chester', 'preston', 'lancashire', 'cumbria'],
-  'North East': ['north east', 'newcastle', 'durham', 'sunderland', 'yorkshire', 'york', 'leeds', 'sheffield', 'harrogate'],
-  'Anywhere in the UK': ['uk', 'united kingdom', 'anywhere', 'nationwide', 'britain', 'great britain', 'england', 'any'],
-};
-const regionOfTown = town => { const t = String(town || '').toLowerCase(); for (const [r, list] of Object.entries(REGIONS)) if (r !== 'Anywhere in the UK' && list.some(x => t === x || t.includes(x))) return r; return ''; };
-function locationMatch(buyer, b) {
-  const locs = (buyer.locations || []).map(l => l.trim()).filter(Boolean); if (!locs.length) return null;
-  const town = String(b.town || '').toLowerCase(), region = regionOfTown(b.town);
-  for (const l of locs) { const x = l.toLowerCase(); if (town && (x === town || town.includes(x) || x.includes(town))) return { kind: 'town', text: 'Same place: ' + b.town }; }
-  for (const l of locs) {
-    const x = l.toLowerCase();
-    for (const [r, list] of Object.entries(REGIONS)) if (list.includes(x) || r.toLowerCase() === x) {
-      if (r === 'Anywhere in the UK') return { kind: 'any', text: 'Buyer looks anywhere in the UK' };
-      if (region && r === region) return { kind: 'region', text: 'Same area: ' + r };
-    }
-  }
-  return { kind: 'none', text: '' };
-}
-function matchScore(buyer, b) {
-  const trades = buyer.trades || []; if (!trades.length) return null;
-  const ind = indOfBiz(b), reasons = []; let score = 0;
-  if (ind && trades.some(t => t.kind === 'ind' && t.id === ind)) { score += 3; reasons.push('Same industry: ' + (indById(ind) ? indById(ind).title : ind)); }
-  else if (trades.some(t => t.kind === 'cat' && t.id === b.cat)) { score += 2; reasons.push('Same type: ' + cat(b.cat).name); }
-  else if (ind && trades.some(t => { if (t.kind !== 'ind') return false; const i = indById(t.id); return i && i.sector === b.cat; })) { score += 1; reasons.push('Related trade in ' + cat(b.cat).name); }
-  if (!score) return null;
-  const lm = locationMatch(buyer, b);
-  if (lm && lm.kind !== 'none') { score += lm.kind === 'town' ? 2 : lm.kind === 'region' ? 1 : 0.5; reasons.push(lm.text); }
-  else if (lm && lm.kind === 'none') reasons.push('Different area from the buyer’s list');
-  const sale = ST.data && ST.data.sale[b.id];
-  if (sale && sale.open) { score += 1; reasons.push('You marked it open to selling'); }
-  return { score, reasons };
-}
-function matchesForBuyer(buyer, n = 8) {
-  return businesses().map(b => ({ b, m: matchScore(buyer, b) })).filter(x => x.m).sort((x, y) => y.m.score - x.m.score || x.b.name.localeCompare(y.b.name)).slice(0, n);
-}
-const isOpen = id => !!(ST.data && ST.data.sale[id] && ST.data.sale[id].open);
+const QUEST_STAGES = [{ id: 'new', name: 'New' }, { id: 'hunting', name: 'On the hunt' }, { id: 'found', name: 'Found something' }, { id: 'introduced', name: 'Introduced' }, { id: 'done', name: 'Settled' }];
+const COMM_STAGES = [{ id: 'enquiry', name: 'Enquiry' }, { id: 'agreed', name: 'Agreed' }, { id: 'making', name: 'Being made' }, { id: 'delivered', name: 'Delivered' }, { id: 'paid', name: 'Paid' }];
+const SEEKER_KINDS = [['client', 'Client'], ['patron', 'Patron'], ['commissioner', 'Commissioner'], ['organisation', 'Organisation'], ['host', 'Host or place'], ['maker', 'Maker'], ['guest', 'Guest']];
+const GATH_STATUS = [['idea', 'Idea'], ['planning', 'Planning'], ['invited', 'Invitations out'], ['held', 'Held']];
+const PAIR_STATUS = [['idea', 'Idea'], ['suggested', 'Suggested to both'], ['met', 'They have met'], ['making', 'Making something'], ['shown', 'Shown or sold']];
+const DISC_STATUS = { noted: 'Noted', 'to-visit': 'Want to visit', visited: 'Visited', connected: 'Led to an introduction' };
+const ENQUIRY_WORDS = { quest: 'Looking for something or an experience', maker: 'Maker or workshop', host: 'Place that could host visits', patron: 'Patron or commissioner', gathering: 'Wants to join a gathering', other: 'Something else' };
+const nameOf = (list, id, dflt) => (list.find(x => x[0] === id) || [id, dflt || id || ''])[1];
 
-/* ---------------- qualification ---------------- */
-function checklist(b) {
-  const keeps = [b.keepName, b.keepStaff];
-  let keepState = 'unknown', keepText = 'Not known yet';
-  if (keeps.includes('no')) { keepState = 'no'; keepText = 'No to ' + [b.keepName === 'no' ? 'the name' : '', b.keepStaff === 'no' ? 'the staff' : ''].filter(Boolean).join(' and '); }
-  else if (keeps.every(k => k === 'yes')) { keepState = 'ok'; keepText = 'Yes'; }
-  else if (keeps.some(k => k)) { keepText = 'Partly known'; }
-  const runText = TRI_LABEL[b.runsDayToDay || ''] || 'Not known yet';
-  return [
-    { k: 'trade', label: 'Trade they want', ok: (b.trades || []).length > 0 || !!b.tradesText, text: buyerTradesText(b) || 'Not set' },
-    { k: 'budget', label: 'Budget', ok: b.budgetMin != null || b.budgetMax != null || !!b.budgetText, text: budgetText(b) || 'Not known yet' },
-    { k: 'run', label: 'Would run it', ok: b.runsDayToDay === 'yes', state: b.runsDayToDay === 'no' ? 'no' : '', text: b.runsDayToDay === 'yes' ? 'Yes' : runText + (b.role === 'investor' && !b.runsDayToDay ? ' · investor' : '') },
-    { k: 'keep', label: 'Keeps the name and staff', ok: keepState === 'ok', state: keepState === 'no' ? 'no' : '', text: keepText },
-    { k: 'funds', label: 'Funds checked', ok: !!b.fundsChecked, text: b.fundsChecked ? 'Yes' : 'Not yet' },
-  ];
-}
-const qualCount = b => checklist(b).filter(c => c.ok).length;
+function emptyCab() { return { discoveries: [], quests: [], seekers: [], gatherings: [], pairings: [], commissions: [], questStages: null, commissionStages: null, enquiryKinds: {} }; }
+function normCab(d) { const e = emptyCab(); d = d && typeof d === 'object' ? d : {}; for (const k of Object.keys(d)) e[k] = d[k]; for (const k of ['discoveries', 'quests', 'seekers', 'gatherings', 'pairings', 'commissions']) if (!Array.isArray(e[k])) e[k] = []; if (!e.enquiryKinds || typeof e.enquiryKinds !== 'object') e.enquiryKinds = {}; return e; }
+const qStages = () => (ST.data && Array.isArray(ST.data.questStages) && ST.data.questStages.length) ? ST.data.questStages : QUEST_STAGES;
+const cStages = () => (ST.data && Array.isArray(ST.data.commissionStages) && ST.data.commissionStages.length) ? ST.data.commissionStages : COMM_STAGES;
+const stageName = (list, id) => (list.find(s => s.id === id) || { name: id || list[0].name }).name;
+const lastStage = list => list[list.length - 1].id;
 
-/* ---------------- storage & sync ---------------- */
-function saveLocal() { try { if (ST.data) localStorage.setItem(LS.buyers, JSON.stringify({ data: ST.data, rev: ST.rev, dirty: ST.dirty })); } catch (e) { } }
-function forgetLocal() { try { localStorage.removeItem(LS.buyers); localStorage.removeItem(LS.sellers); localStorage.removeItem(LS.key); } catch (e) { } Object.assign(ST, { data: null, rev: 0, dirty: false, loaded: false, unlocked: false, conflict: null, sellers: null, inbox: null }); }
-const headers = () => ({ 'X-App-Key': KEY() || '' });
-function loadLocal() {
-  if (ST.data) return;
-  try { const c = JSON.parse(localStorage.getItem(LS.buyers) || 'null'); if (c && c.data) { ST.data = normBuyers(c.data); ST.rev = c.rev || 0; ST.dirty = !!c.dirty; } } catch (e) { }
-  try { const s = JSON.parse(localStorage.getItem(LS.sellers) || 'null'); if (s && !ST.sellers) ST.sellers = s; } catch (e) { }
-}
-async function loadSellers() {
-  // read-only: the live map document if the Worker has one, otherwise the shipped list
+const ST = { data: null, rev: 0, dirty: false, loaded: false, conflict: null, state: '', view: 'today', open: null, kind: '', q: '', filter: 'open', inbox: null, inboxErr: '', comm: null, play: null, pb: null, old: null };
+let PLAYBOOK = { lines: [] };
+const seekerBy = id => ST.data && ST.data.seekers.find(s => s.id === id);
+const questBy = id => ST.data && ST.data.quests.find(s => s.id === id);
+
+/* ---------------- storage ---------------- */
+function saveLocal() { try { if (ST.data) localStorage.setItem(LS.cab, JSON.stringify({ data: ST.data, rev: ST.rev, dirty: ST.dirty })); } catch (e) { } }
+function loadLocal() { try { const j = JSON.parse(localStorage.getItem(LS.cab) || 'null'); if (j && j.data) { ST.data = normCab(j.data); ST.rev = j.rev || 0; ST.dirty = !!j.dirty; } } catch (e) { } }
+let timer = null, pushing = false;
+function commit() { ST.dirty = true; saveLocal(); render(); clearTimeout(timer); timer = setTimeout(push, 900); }
+async function push() {
+  if (PREVIEW || !KEY() || !ST.dirty || ST.conflict) return;
+  if (pushing) { clearTimeout(timer); timer = setTimeout(push, 800); return; }
+  pushing = true; const snap = JSON.stringify(ST.data); ST.state = 'Saving…'; paintState();
   try {
-    const r = await fetch(SYNC_URL + '/data', { headers: headers(), cache: 'no-store' });
-    if (r.ok) { const j = await r.json(); if (j && j.data && Array.isArray(j.data.businesses)) { ST.sellers = j.data; try { localStorage.setItem(LS.sellers, JSON.stringify(j.data)); } catch (e) { } } }
-  } catch (e) { }
-  if (!ST.sellers) { try { const r = await fetch(MAP_BASE + 'data.json'); if (r.ok) ST.sellers = await r.json(); } catch (e) { } }
-  if (ST.sellers) ST.cats = ST.sellers.categories || [];
-  render();
+    const r = await fetch(SYNC_URL + '/cabinet', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-App-Key': KEY() }, body: JSON.stringify({ baseRev: ST.rev, data: ST.data, device: 'seekers-cabinet' }) });
+    if (r.status === 401) { ST.state = 'Locked'; paintState(); return; }
+    if (r.status === 409) { const j = await r.json(); ST.conflict = { data: normCab(j.data), rev: j.rev }; render(); return; }
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json(); ST.rev = j.rev; if (JSON.stringify(ST.data) === snap) ST.dirty = false; saveLocal();
+    ST.state = ST.dirty ? 'Saving…' : 'Saved'; if (ST.dirty) { clearTimeout(timer); timer = setTimeout(push, 600); }
+  } catch (e) { ST.state = 'Saved on this device'; clearTimeout(timer); timer = setTimeout(push, 20000); }
+  finally { pushing = false; paintState(); }
 }
-async function loadPublic() {
-  try { const r = await fetch(MAP_BASE + 'industries.json'); if (r.ok) { const j = await r.json(); ST.inds = j.industries || []; ST.subs = j.subs || {}; } } catch (e) { }
-  try { const r = await fetch('prospects.json'); if (r.ok) ST.prospects = await r.json(); } catch (e) { }
-  if (!ST.cats.length) { try { const r = await fetch(MAP_BASE + 'data.json'); if (r.ok) { const j = await r.json(); ST.cats = j.categories || []; if (!ST.sellers) ST.sellers = j; } } catch (e) { } }
+async function pull(force) {
+  if (PREVIEW || !KEY()) return;
+  if (ST.dirty && !force) { push(); return; }
+  try {
+    const r = await fetch(SYNC_URL + '/cabinet', { headers: { 'X-App-Key': KEY() }, cache: 'no-store' });
+    if (r.status === 401) { ST.state = 'Locked'; render(); return; }
+    if (!r.ok) throw new Error();
+    const j = await r.json();
+    if (ST.dirty) return;
+    ST.data = normCab(j.data); ST.rev = j.rev || 0; ST.loaded = true; ST.state = 'Saved'; saveLocal();
+  } catch (e) { ST.state = ST.data ? 'Saved on this device' : 'Offline'; if (!ST.data) ST.data = emptyCab(); }
   render();
 }
 async function loadInbox() {
-  if (!KEY()) return;
-  try {
-    const r = await fetch(SYNC_URL + '/intake', { headers: headers(), cache: 'no-store' });
-    if (r.status === 401) return;
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    ST.inbox = (await r.json()).items || []; ST.inboxErr = '';
-  } catch (e) { ST.inboxErr = 'Could not load sign-ups just now.'; if (!ST.inbox) ST.inbox = []; }
+  if (PREVIEW || !KEY()) return;
+  try { const r = await fetch(SYNC_URL + '/intake', { headers: { 'X-App-Key': KEY() }, cache: 'no-store' }); if (!r.ok) throw new Error(); const j = await r.json(); ST.inbox = j.items || []; ST.inboxErr = ''; }
+  catch (e) { ST.inboxErr = 'Could not check for enquiries.'; }
   render();
 }
-async function load(force) {
-  const k = KEY(); if (!k) { ST.unlocked = false; render(); return; }
-  if (ST.loading || (ST.loaded && !force)) return;
-  ST.loading = true; loadLocal();
-  try {
-    const r = await fetch(SYNC_URL + '/buyers', { headers: headers(), cache: 'no-store' });
-    if (r.status === 401) { forgetLocal(); render(); return; }
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const j = await r.json();
-    if (ST.dirty) {
-      if (j.rev === ST.rev) { ST.unlocked = true; ST.loaded = true; push(); }
-      else { ST.conflict = { data: normBuyers(j.data), rev: j.rev }; ST.unlocked = true; ST.loaded = true; }
-    } else { ST.data = normBuyers(j.data); ST.rev = j.rev || 0; ST.unlocked = true; ST.loaded = true; ST.conflict = null; saveLocal(); }
-    ST.state = ST.dirty ? 'Not saved yet' : 'Saved privately';
-  } catch (e) {
-    ST.unlocked = !!KEY(); ST.loaded = true; if (!ST.data) ST.data = emptyBuyers();
-    ST.state = 'Offline · showing this device’s copy';
-  } finally { ST.loading = false; }
-  render();
+async function loadOld() {
+  if (PREVIEW || !KEY()) return;
+  try { const r = await fetch(SYNC_URL + '/buyers', { headers: { 'X-App-Key': KEY() }, cache: 'no-store' }); if (r.ok) { const j = await r.json(); ST.old = j.data || null; } } catch (e) { }
 }
-let pushTimer = null, pushing = false;
-function commit(opts = {}) {
-  if (!ST.data) return;
-  ST.dirty = true; saveLocal(); ST.state = 'Saving…';
-  if (!opts.quiet) render(); else paintState();
-  clearTimeout(pushTimer); pushTimer = setTimeout(push, 900);
-}
-async function push(force) {
-  if (!KEY() || !ST.dirty || !ST.data) return;
-  if (ST.conflict && !force) return;
-  if (pushing) { clearTimeout(pushTimer); pushTimer = setTimeout(push, 800); return; }
-  pushing = true; const snap = JSON.stringify(ST.data);
-  try {
-    const r = await fetch(SYNC_URL + '/buyers', { method: 'PUT', headers: { 'Content-Type': 'application/json', ...headers() }, body: JSON.stringify({ baseRev: ST.rev, data: ST.data, device: 'legacy-buyers' }) });
-    if (r.status === 401) { forgetLocal(); render(); return; }
-    if (r.status === 409) { const j = await r.json(); ST.conflict = { data: normBuyers(j.data), rev: j.rev }; ST.state = 'Newer changes on another device'; render(); return; }
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const j = await r.json(); ST.rev = j.rev; ST.conflict = null;
-    if (JSON.stringify(ST.data) === snap) ST.dirty = false;
-    saveLocal(); ST.state = ST.dirty ? 'Saving…' : 'Saved privately';
-    if (ST.dirty) { clearTimeout(pushTimer); pushTimer = setTimeout(push, 600); }
-  } catch (e) { ST.state = 'Offline · will save when back online'; clearTimeout(pushTimer); pushTimer = setTimeout(push, 20000); }
-  finally { pushing = false; }
-  paintState();
-}
-function paintState() { const el = $('#savestate'); if (el) el.textContent = ST.unlocked ? (ST.state || '') : ''; }
-function addLog(b, text) { b.log = Array.isArray(b.log) ? b.log : []; b.log.push({ at: nowIso(), text }); if (b.log.length > 80) b.log = b.log.slice(-80); }
+function paintState() { const el = $('#savestate'); if (el) el.textContent = PREVIEW ? 'Preview' : (KEY() ? ST.state : ''); }
 
 /* ---------------- dialogs ---------------- */
 function toast(t) { const el = $('#toast'); el.textContent = t; el.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => (el.hidden = true), 2400); }
 function dialog(html, onOk) {
   const d = $('#dlg'), f = $('#dlgform'); f.innerHTML = html;
   f.onsubmit = ev => { const v = ev.submitter && ev.submitter.value; if (v === 'ok' && onOk) { const keep = onOk(f); if (keep === false) { ev.preventDefault(); return; } } };
+  d.onclose = null;
   if (!d.open) d.showModal();
   const first = f.querySelector('input:not([type=hidden]),select,textarea'); if (first && !matchMedia('(pointer:coarse)').matches) first.focus();
 }
-function askConfirm(title, detail, okLabel = 'Delete', danger = true) {
+function askConfirm(title, detail, okLabel = 'Remove', danger = true) {
   return new Promise(res => {
     const d = $('#dlg'), f = $('#dlgform');
-    f.innerHTML = '<h2>' + esc(title) + '</h2>' + (detail ? '<p>' + esc(detail) + '</p>' : '') + '<div class="btns"><button value="cancel" class="btn">Cancel</button><button value="ok" class="btn ' + (danger ? 'danger' : 'primary') + '">' + esc(okLabel) + '</button></div>';
+    f.innerHTML = '<h2>' + esc(title) + '</h2>' + (detail ? '<p>' + esc(detail) + '</p>' : '') + '<div class="btns"><button value="cancel" class="btn">Keep it</button><button value="ok" class="btn ' + (danger ? 'danger' : 'primary') + '">' + esc(okLabel) + '</button></div>';
     let done = false; const finish = v => { if (done) return; done = true; res(v); };
     f.onsubmit = ev => finish(ev.submitter && ev.submitter.value === 'ok');
     d.onclose = () => finish(false);
     if (!d.open) d.showModal();
   });
 }
+const field = (label, name, value, attrs = '') => '<label class="field"><span>' + label + '</span><input name="' + name + '" value="' + esc(value || '') + '" ' + attrs + '></label>';
+const area = (label, name, value, rows = 3, ph = '') => '<label class="field"><span>' + label + '</span><textarea name="' + name + '" rows="' + rows + '" placeholder="' + esc(ph) + '">' + esc(value || '') + '</textarea></label>';
+const select = (label, name, opts, value) => '<label class="field"><span>' + label + '</span><select name="' + name + '">' + opts.map(o => '<option value="' + esc(o[0]) + '"' + (o[0] === value ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select></label>';
+const formBtns = (del, okLabel = 'Save') => '<div class="btns">' + (del ? '<button type="button" class="btn quiet-danger" data-del="' + del + '">Remove</button>' : '') + '<span class="grow"></span><button value="cancel" class="btn">Cancel</button><button value="ok" class="btn primary">' + okLabel + '</button></div>';
+const val = (f, n) => (f.elements[n] ? String(f.elements[n].value || '').trim() : '');
 
-/* ---------------- listen (device voices) ---------------- */
+/* ---------------- listen (device voices, with a voice choice) ---------------- */
 const Listen = (() => {
   const synth = window.speechSynthesis;
   const VK = 'lb:voice';
@@ -258,7 +146,7 @@ const Listen = (() => {
   }
   function textOf(el) {
     const c = el.cloneNode(true);
-    c.querySelectorAll('button,svg,.no-listen,[hidden],dialog,.sources').forEach(x => x.remove());
+    c.querySelectorAll('button,svg,.no-listen,[hidden],dialog,.sources,input,select').forEach(x => x.remove());
     return (c.innerText || c.textContent || '').replace(/\s+/g, ' ').trim();
   }
   function renderMenu() {
@@ -276,273 +164,504 @@ const Listen = (() => {
   document.addEventListener('click', e => {
     const b = e.target.closest('[data-listen]'); if (!b) return;
     const host = document.querySelector('[data-lkey="' + CSS.escape(b.dataset.listen) + '"]'); if (!host) return;
-    start(b.dataset.listen, b.dataset.ltitle || 'Legacy Buyers', textOf(host));
+    start(b.dataset.listen, b.dataset.ltitle || "The Seekers' Cabinet", textOf(host));
   });
   return { stop, refresh: ui, supported: !!synth };
 })();
 const listenBtn = (key, title) => Listen.supported ? '<button type="button" class="listen" data-listen="' + esc(key) + '" data-ltitle="' + esc(title) + '" aria-label="Listen: ' + esc(title) + '" title="Listen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4Z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg></button>' : '';
 
-/* ---------------- views ---------------- */
-function go(view, opts = {}) { ST.view = view; Object.assign(ST, opts); if (location.hash !== '#' + view && !opts.keepHash) history.pushState({ view }, '', '#' + view); render(); window.scrollTo(0, 0); }
-const statusPill = b => '<span class="pill s-' + statusOf(b) + '">' + esc(pipeName(statusOf(b))) + '</span>';
-function followPill(b) {
-  if (!b.followUp) return '';
-  const t = todayStr();
-  if (b.followUp < t) return '<span class="pill due">Overdue · ' + esc(fmtDay(b.followUp)) + '</span>';
-  if (b.followUp === t) return '<span class="pill today">Today</span>';
-  return '<span class="pill">' + esc(fmtDay(b.followUp)) + '</span>';
-}
-function buyerItem(b, right) {
-  return '<button class="item" data-act="buyer" data-id="' + esc(b.id) + '"><span class="item-main"><span class="item-t">' + esc(b.name || 'Unnamed buyer') + '</span><span class="item-s">' + esc(buyerTradesText(b) || 'No trades yet') + (budgetText(b) ? ' · ' + esc(budgetText(b)) : '') + '</span></span>' + (right ?? statusPill(b)) + '<span class="chev" aria-hidden="true">›</span></button>';
-}
-const signupLinkCard = () => '<section class="signup-card"><div class="block-h"><h3>Buyer sign-up page</h3>' + listenBtn('lb:signupcard', 'sign-up page') + '</div><div data-lkey="lb:signupcard"><p class="muted small" style="margin:0">Send this link to people who might want to buy a legacy business. Their answers come to Sign-ups, and nobody joins your pipeline until you approve them.</p></div><div class="copylink"><code>' + esc(SIGNUP_URL.replace(/^https?:\/\//, '')) + '</code><button class="btn small" data-act="copylink">Copy link</button></div><p style="margin:10px 0 0"><a class="linkbtn" href="signup/" target="_blank" rel="noopener">Open the sign-up page</a></p></section>';
-const footer = () => '<footer class="foot"><span>Shares its private buyer list with the Buyers tab on the map.</span><a href="' + MAP_URL + '">Wealth Trade Map ›</a></footer>';
+/* ---------------- navigation ---------------- */
+const VIEWS = ['today', 'quests', 'gatherings', 'people', 'more', 'pairings', 'commissions', 'commissioners', 'enquiries', 'playbook', 'finds', 'quest', 'gathering', 'person', 'pairing', 'commission', 'commissioner', 'pb'];
+const PARENT = { quest: 'quests', gathering: 'gatherings', person: 'people', pairing: 'pairings', commission: 'commissions', commissioner: 'commissioners', pb: 'playbook', pairings: 'more', commissions: 'more', commissioners: 'more', enquiries: 'more', playbook: 'more', finds: 'more' };
+function go(view, opts = {}) { ST.view = view; ST.open = opts.open ?? null; if (opts.play !== undefined) ST.play = opts.play; const h = '#' + view + (ST.open ? '=' + encodeURIComponent(ST.open) : ''); if (location.hash !== h) history.pushState({}, '', h); render(); window.scrollTo(0, 0); }
+function readHash() { const h = location.hash.slice(1); const [v, id] = h.split('='); if (VIEWS.includes(v)) { ST.view = v; ST.open = id ? decodeURIComponent(id) : null; } }
 
-function nextStep() {
-  const D = ST.data, t = todayStr();
-  const inbox = ST.inbox || [];
-  if (inbox.length) return { text: inbox.length === 1 ? 'Review 1 new sign-up.' : 'Review ' + inbox.length + ' new sign-ups.', why: 'Approve the ones worth talking to. They join your pipeline as prospects.', act: 'view', view: 'inbox', label: 'Open sign-ups' };
-  if (!D.buyers.length) return { text: 'Add your first buyer prospect.', why: 'Pick one from Prospects, add someone you have met, or share the sign-up link.', act: 'view', view: 'prospects', label: 'See prospects' };
-  const due = D.buyers.filter(b => b.followUp && b.followUp <= t).sort((a, b) => a.followUp.localeCompare(b.followUp));
-  if (due.length) { const b = due[0]; return { text: 'Follow up with ' + (b.name || 'a buyer') + '.', why: b.followNote || (b.followUp < t ? 'The follow-up was due on ' + fmtDay(b.followUp) + '.' : 'You planned to follow up today.'), act: 'buyer', id: b.id, label: 'Open buyer' }; }
-  const fresh = D.buyers.find(b => statusOf(b) === 'prospect');
-  if (fresh) return { text: 'Make first contact with ' + (fresh.name || 'a prospect') + '.', why: 'Use their public contact route, and ask what business they would buy tomorrow if it existed.', act: 'buyer', id: fresh.id, label: 'Open prospect' };
-  const talking = D.buyers.find(b => ['contacted', 'talking'].includes(statusOf(b)) && qualCount(b) < 5);
-  if (talking) { const miss = checklist(talking).find(c => !c.ok); return { text: 'Finish qualifying ' + (talking.name || 'a buyer') + '.', why: miss ? 'Still to check: ' + miss.label.toLowerCase() + '.' : '', act: 'buyer', id: talking.id, label: 'Open buyer' }; }
-  const ready = D.buyers.find(b => ['qualified', 'active'].includes(statusOf(b)) && matchesForBuyer(b, 1).length && !D.deals.some(d => d.buyerId === b.id));
-  if (ready) return { text: 'Look at matching businesses for ' + (ready.name || 'a buyer') + '.', why: 'Matches use trade and location only. A match does not mean a business is for sale.', act: 'buyer', id: ready.id, label: 'See matches' };
-  const noDate = D.buyers.find(b => !b.followUp && statusOf(b) !== 'active');
-  if (noDate) return { text: 'Set a follow-up date for ' + (noDate.name || 'a buyer') + '.', why: 'A date brings them back to this page on the right day.', act: 'buyer', id: noDate.id, label: 'Open buyer' };
-  return { text: 'Find one more buyer.', why: 'Look through Prospects for a firm that buys businesses like the ones on your map.', act: 'view', view: 'prospects', label: 'See prospects' };
-}
-function todayHtml() {
-  const D = ST.data, t = todayStr(), n = nextStep();
-  const due = D.buyers.filter(b => b.followUp && b.followUp <= t).sort((a, b) => a.followUp.localeCompare(b.followUp));
-  const soon = D.buyers.filter(b => b.followUp && b.followUp > t && b.followUp <= addDays(7)).sort((a, b) => a.followUp.localeCompare(b.followUp));
-  const counts = PIPE.map(([s, name]) => [s, name, D.buyers.filter(b => statusOf(b) === s).length]);
-  const qualified = D.buyers.filter(b => qualCount(b) === 5).length;
-  const conflict = ST.conflict ? '<section class="block"><h3>Newer changes on another device</h3><p class="muted small">The buyer list was changed somewhere else since this device last saved.</p><div class="row-actions"><button class="btn primary small" data-act="usetheirs">Use the newer version</button><button class="btn small" data-act="keepmine">Keep this device’s version</button></div></section>' : '';
-  return conflict + '<section class="next" data-lkey="lb:today"><div class="block-h"><span class="eyebrow" style="margin:0">Today · ' + esc(new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' })) + '</span>' + listenBtn('lb:today', 'today') + '</div>' +
-    '<h2>' + esc(n.text) + '</h2><p>' + esc(n.why) + '</p><button class="btn primary" data-act="' + n.act + '"' + (n.id ? ' data-id="' + esc(n.id) + '"' : '') + (n.view ? ' data-view="' + n.view + '"' : '') + '>' + esc(n.label) + '</button></section>' +
-    '<section class="section"><div class="section-h"><h3>Who to contact or follow up with</h3><span class="count">' + due.length + '</span></div>' +
-    (due.length ? '<div class="list">' + due.map(b => buyerItem(b, followPill(b))).join('') + '</div>' : '<div class="empty">Nothing is due today.' + (soon.length ? ' Next up: ' + esc(soon[0].name || 'a buyer') + ' on ' + esc(fmtDay(soon[0].followUp)) + '.' : '') + '</div>') + '</section>' +
-    (soon.length ? '<section class="section"><div class="section-h"><h3>Coming up this week</h3></div><div class="list">' + soon.map(b => buyerItem(b, followPill(b))).join('') + '</div></section>' : '') +
-    '<section class="section"><div class="section-h"><h3>Where your buyers stand</h3><button class="quiet" data-act="view" data-view="pipeline">Open pipeline ›</button></div><div class="flow">' + counts.map(([s, name, c]) => '<button data-act="filter" data-filter="' + s + '">' + esc(name) + '<b>' + c + '</b></button>').join('') + '</div>' +
-    '<p class="muted small" style="margin:6px 2px 0">' + D.buyers.length + ' buyer' + (D.buyers.length === 1 ? '' : 's') + ' · ' + qualified + ' fully qualified · ' + D.deals.length + ' introduction' + (D.deals.length === 1 ? '' : 's') + ' on the map</p></section>' +
-    signupLinkCard() + footer();
-}
-function pipelineHtml() {
-  const D = ST.data, q = ST.q.trim().toLowerCase();
-  let list = D.buyers.slice();
-  if (ST.filter !== 'all') list = list.filter(b => statusOf(b) === ST.filter);
-  if (q) list = list.filter(b => [b.name, b.contact, b.notes, buyerTradesText(b), (b.locations || []).join(' ')].join(' ').toLowerCase().includes(q));
-  const order = PIPE.map(p => p[0]);
-  list.sort((a, b) => order.indexOf(statusOf(a)) - order.indexOf(statusOf(b)) || (a.followUp || '9999').localeCompare(b.followUp || '9999') || String(a.name).localeCompare(String(b.name)));
-  return '<div class="profile-head"><h2>Pipeline</h2><button class="btn small" data-act="addbuyer">Add a buyer</button></div>' +
-    '<p class="muted small" style="margin-top:0">' + D.buyers.length + ' buyer' + (D.buyers.length === 1 ? '' : 's') + '. The same list as the Buyers tab on the map.</p>' +
-    '<div class="flow"><button data-act="filter" data-filter="all" aria-pressed="' + (ST.filter === 'all') + '">All<b>' + D.buyers.length + '</b></button>' + PIPE.map(([s, name]) => '<button data-act="filter" data-filter="' + s + '" aria-pressed="' + (ST.filter === s) + '">' + name + '<b>' + D.buyers.filter(b => statusOf(b) === s).length + '</b></button>').join('') + '</div>' +
-    (D.buyers.length > 5 ? '<input class="search" type="search" id="q" placeholder="Search buyers" value="' + esc(ST.q) + '" aria-label="Search buyers">' : '') +
-    (list.length ? '<div class="list">' + list.map(b => buyerItem(b, '<span style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end">' + followPill(b) + statusPill(b) + '</span>')).join('') + '</div>' : '<div class="empty">' + (D.buyers.length ? 'No buyers here yet.' : 'No buyers yet. Add one, pick a prospect, or share the sign-up link.') + '</div>') + footer();
-}
-function matchHtml(buyer, x) {
-  const b = x.b, deals = ST.data.deals.filter(d => d.buyerId === buyer.id && d.businessId === b.id);
-  const stage = deals.length ? (ST.data.stages.find(s => s.id === deals[0].stage) || {}).name || deals[0].stage : '';
-  return '<div class="match"><div class="match-t"><span class="match-n">' + esc(b.name) + '</span>' + (isOpen(b.id) ? '<span class="pill open">Open to selling</span>' : '') + '</div>' +
-    '<div class="match-r">' + esc(b.sub || cat(b.cat).name) + ' · ' + esc(b.town || '') + '</div><div class="match-r">' + esc(x.m.reasons.join(' · ')) + '</div>' +
-    '<div class="match-a">' + (deals.length ? '<span class="pill">Introduction: ' + esc(stage) + '</span>' : '<button class="btn small" data-act="shortlist" data-id="' + esc(buyer.id) + '" data-biz="' + esc(b.id) + '">Shortlist introduction</button>') + (b.url ? '<a class="btn small" href="' + esc(b.url) + '" target="_blank" rel="noopener">Website</a>' : '') + '</div></div>';
-}
-function buyerHtml(b) {
-  if (!b) return '<button class="back" data-act="view" data-view="pipeline">‹ Pipeline</button><div class="empty">This buyer is no longer here.</div>';
-  const cl = checklist(b), done = cl.filter(c => c.ok).length, st = statusOf(b), si = PIPE.findIndex(p => p[0] === st);
-  const matches = matchesForBuyer(b, 8);
-  const deals = ST.data.deals.filter(d => d.buyerId === b.id);
-  const log = (b.log || []).slice().reverse().slice(0, 12);
-  const kv = [];
-  if (b.contact) kv.push(['Contact', esc(b.contact)]);
-  if (b.email && !(b.contact || '').includes(b.email)) kv.push(['Email', esc(b.email)]);
-  if (b.phone && !(b.contact || '').includes(b.phone)) kv.push(['Phone', esc(b.phone)]);
-  kv.push(['Trades wanted', esc(buyerTradesText(b) || 'Not set')]);
-  kv.push(['Budget', esc(budgetText(b) || 'Not known yet')]);
-  kv.push(['Locations', esc((b.locations || []).join(', ') || 'Not set')]);
-  if (b.role) kv.push(['Operator or investor', esc(ROLE_LABEL[b.role] || b.role)]);
-  if (b.funding) kv.push(['Funding', esc(FUND_LABEL[b.funding] || b.funding)]);
-  kv.push(['Would run it day to day', esc(TRI_LABEL[b.runsDayToDay || ''])]);
-  kv.push(['Keep the name', esc(TRI_LABEL[b.keepName || ''])]);
-  kv.push(['Keep the craft', esc(TRI_LABEL[b.keepCraft || ''])]);
-  kv.push(['Keep the staff', esc(TRI_LABEL[b.keepStaff || ''])]);
-  if (b.source) kv.push(['Came from', esc(b.source)]);
-  if (b.website) kv.push(['Website', '<a href="' + esc(b.website) + '" target="_blank" rel="noopener">' + esc(b.website.replace(/^https?:\/\//, '')) + '</a>']);
-  return '<button class="back" data-act="view" data-view="pipeline">‹ Pipeline</button>' +
-    '<div class="profile-head" data-lkey="lb:buyer"><div><h2>' + esc(b.name || 'Unnamed buyer') + '</h2><p class="meta-line">' + esc(pipeName(st)) + ' · ' + done + ' of 5 checks done</p></div>' + listenBtn('lb:buyer', b.name || 'buyer') + '</div>' +
-    '<div class="steps" role="group" aria-label="Pipeline stage">' + PIPE.map(([s, name], i) => '<button data-act="status" data-id="' + esc(b.id) + '" data-status="' + s + '" class="' + (i < si ? 'done ' : '') + (i === si ? 'cur' : '') + '" aria-pressed="' + (i === si) + '"><i></i><span>' + name + '</span></button>').join('') + '</div>' +
-    '<section class="block"><div class="block-h"><h3>Qualification</h3><span class="count">' + done + ' of 5</span></div><div class="progress-line" aria-hidden="true"><i style="width:' + (done * 20) + '%"></i></div>' +
-    '<ul class="check">' + cl.map(c => '<li class="' + (c.ok ? 'ok' : c.state === 'no' ? 'no' : '') + '"><span class="tick" aria-hidden="true">' + (c.ok ? '✓' : c.state === 'no' ? '✕' : '') + '</span><span>' + esc(c.label) + '</span><span class="cv">' + esc(c.text) + '</span></li>').join('') + '</ul>' +
-    '<div class="row-actions" style="margin-top:8px"><label class="checks" style="margin:0"><span style="display:inline-flex;gap:7px;align-items:center;font-size:14px"><input type="checkbox" data-funds="' + esc(b.id) + '"' + (b.fundsChecked ? ' checked' : '') + '> Funds checked</span></label>' + (done === 5 && !['qualified', 'active'].includes(st) ? '<button class="btn small" data-act="status" data-id="' + esc(b.id) + '" data-status="qualified">Mark as qualified</button>' : '') + '</div></section>' +
-    '<section class="block"><div class="block-h"><h3>Follow-up</h3>' + followPill(b) + '</div>' +
-    '<div class="inline-edit"><input type="date" id="fdate" value="' + esc(b.followUp || '') + '" aria-label="Follow-up date"><button class="btn small" data-act="savedate" data-id="' + esc(b.id) + '">Save date</button>' + (b.followUp ? '<button class="quiet" data-act="cleardate" data-id="' + esc(b.id) + '">Clear</button>' : '') + '</div>' +
-    '<label class="field"><span>Follow-up note</span><textarea id="fnote" rows="2" placeholder="What to ask or send next time">' + esc(b.followNote || '') + '</textarea></label><div class="row-actions" style="margin-top:8px"><button class="btn small" data-act="savenote" data-id="' + esc(b.id) + '">Save note</button><button class="quiet" data-act="donefollow" data-id="' + esc(b.id) + '">Followed up · set next week</button></div></section>' +
-    '<section class="block"><div class="block-h"><h3>Details</h3><button class="quiet" data-act="editbuyer" data-id="' + esc(b.id) + '">Edit</button></div><dl class="kv">' + kv.map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + v + '</dd>').join('') + '</dl>' +
-    (b.background ? '<p class="lbl" style="margin-top:12px">Background</p><p class="notes">' + esc(b.background) + '</p>' : '') + (b.plans ? '<p class="lbl" style="margin-top:12px">Plans for the name and staff</p><p class="notes">' + esc(b.plans) + '</p>' : '') +
-    (b.notes ? '<p class="lbl" style="margin-top:12px">Notes</p><p class="notes">' + esc(b.notes) + '</p>' : '') + '</section>' +
-    '<section class="block"><div class="block-h"><h3>Matching businesses on the map</h3><span class="count">' + matches.length + '</span></div>' +
-    (!(b.trades || []).length ? '<p class="muted small">Add the trades they want (tap Edit) to see matches.' + (b.tradesText ? ' They wrote: “' + esc(b.tradesText) + '”.' : '') + '</p>' : matches.length ? matches.map(x => matchHtml(b, x)).join('') : '<p class="muted small">No businesses on the map match these trades yet.</p>') +
-    '<p class="muted small" style="margin:10px 0 0">Matches use trade and location only. A business is only marked open to selling if you marked it so on the map.</p></section>' +
-    (deals.length ? '<section class="block"><div class="block-h"><h3>Introductions</h3></div>' + deals.map(d => { const bz = businesses().find(x => x.id === d.businessId); const s = ST.data.stages.find(s => s.id === d.stage); return '<div class="match"><div class="match-t"><span class="match-n">' + esc(bz ? bz.name : 'Removed business') + '</span><span class="pill">' + esc(s ? s.name : d.stage) + '</span></div></div>'; }).join('') + '<p class="muted small" style="margin:8px 0 0">Move introductions through their stages on the map’s Buyers tab.</p></section>' : '') +
-    (log.length ? '<details class="fold"><summary>History</summary><div class="fold-body"><ul class="log">' + log.map(l => '<li><time>' + esc(fmtWhen(l.at)) + '</time>' + esc(l.text) + '</li>').join('') + '</ul></div></details>' : '') +
-    '<p style="margin-top:22px"><button class="quiet" style="color:var(--red)" data-act="delbuyer" data-id="' + esc(b.id) + '">Delete buyer</button></p>' + footer();
-}
-function prospectAdded(p) { return ST.data && ST.data.buyers.find(b => b.prospectId === p.id || String(b.name || '').toLowerCase() === p.name.toLowerCase()); }
-function prospectsHtml() {
-  const P = ST.prospects; if (!P) return '<h2>Prospects</h2><p class="muted">Loading…</p>';
-  const q = ST.pq.trim().toLowerCase();
-  const items = P.items.filter(p => !q || [p.name, p.kind, p.criteria, p.record, p.fit].join(' ').toLowerCase().includes(q));
-  return '<div data-lkey="lb:prospects"><div class="profile-head"><h2>Prospects</h2>' + listenBtn('lb:prospects', 'prospects') + '</div>' +
-    '<p class="muted small" style="margin-top:0">' + P.items.length + ' organisations that buy established UK businesses. Public sources, checked ' + esc(P.checked) + '. Add one to your pipeline with a tap.</p></div>' +
-    '<input class="search" type="search" id="pq" placeholder="Search prospects" value="' + esc(ST.pq) + '" aria-label="Search prospects">' +
-    P.groups.map(g => { const list = items.filter(p => p.group === g.id); if (!list.length) return ''; return '<section class="section"><div class="section-h"><h3>' + esc(g.name) + '</h3><span class="count">' + list.length + '</span></div><p class="group-note">' + esc(g.note) + '</p>' +
-      list.map(p => { const added = prospectAdded(p); return '<article class="prospect" data-lkey="lb:p:' + esc(p.id) + '"><div class="profile-head"><h3>' + esc(p.name) + '</h3>' + listenBtn('lb:p:' + p.id, p.name) + '</div><p class="kind">' + esc(p.kind) + '</p>' +
-        '<dl><dt>What they look for</dt><dd>' + esc(p.criteria) + '</dd><dt>Their record</dt><dd>' + esc(p.record) + '</dd><dt>Best fit</dt><dd>' + esc(p.fit) + '</dd></dl>' +
-        '<div class="sources no-listen">' + '<a href="' + esc(p.contact) + '" target="_blank" rel="noopener">' + esc(p.contactLabel || 'Website') + ' ›</a>' + p.sources.filter(s => s !== p.contact && s !== p.website).map((s, i) => '<a href="' + esc(s) + '" target="_blank" rel="noopener">Source ' + (i + 1) + '</a>').join('') + '</div>' +
-        '<div class="row-actions no-listen">' + (added ? '<button class="btn small" data-act="buyer" data-id="' + esc(added.id) + '">In your pipeline · open</button>' : '<button class="btn small primary" data-act="addprospect" data-id="' + esc(p.id) + '">Add to pipeline</button>') + '</div></article>'; }).join('') + '</section>'; }).join('') +
-    (items.length ? '' : '<div class="empty">No prospects match that search.</div>') + footer();
-}
-function inboxHtml() {
-  const items = ST.inbox || [];
-  return '<div class="profile-head"><h2>Sign-ups</h2>' + listenBtn('lb:inbox', 'sign-ups') + '</div>' +
-    '<div data-lkey="lb:inbox"><p class="muted small" style="margin-top:0">People who filled in your sign-up page. Nothing joins your pipeline until you approve it.</p></div>' +
-    (ST.inboxErr ? '<p class="err">' + esc(ST.inboxErr) + '</p>' : '') +
-    (ST.inbox === null ? '<div class="empty">Loading…</div>' : items.length ? items.map(s => '<article class="prospect" data-lkey="lb:s:' + esc(s.id) + '"><div class="profile-head"><h3>' + esc(s.name) + '</h3>' + listenBtn('lb:s:' + s.id, s.name) + '</div><p class="kind">Received ' + esc(fmtWhen(s.receivedAt)) + '</p>' +
-      '<dl class="kv">' + [['Email', s.email], ['Phone', s.phone], ['Background', s.background], ['Trades wanted', s.trades], ['Budget', s.budget], ['Locations', s.locations], ['Funding', FUND_LABEL[s.funding] || s.funding], ['Operator or investor', ROLE_LABEL[s.role] === 'Not known yet' ? '' : ROLE_LABEL[s.role]], ['Plans for name and staff', s.plans]].filter(x => x[1]).map(([k, v]) => '<dt>' + esc(k) + '</dt><dd>' + esc(v) + '</dd>').join('') + '</dl>' +
-      '<div class="row-actions no-listen" style="margin-top:14px"><button class="btn small primary" data-act="approve" data-id="' + esc(s.id) + '">Approve</button><button class="btn small" data-act="decline" data-id="' + esc(s.id) + '">Decline</button></div></article>').join('') : '<div class="empty">No sign-ups waiting.</div>') +
-    signupLinkCard() + footer();
-}
-function lockedHtml() {
-  return '<section class="locked"><div class="lock-ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="5" y="10.5" width="14" height="10" rx="2.5"/><path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/></svg></div>' +
-    '<h2>Private workspace</h2><p>Enter the same passphrase you use for the Wealth Trade Map. Your buyers are kept privately and shared with the map’s Buyers tab.</p>' +
-    '<form id="unlock"><input type="password" id="pass" autocomplete="current-password" placeholder="Passphrase" aria-label="Passphrase" required><button class="btn primary">Unlock</button></form><p class="err" id="unlockerr"></p>' +
-    '<p class="small" style="margin-top:14px"><a href="' + MAP_URL + '">Wealth Trade Map ›</a></p></section>';
-}
+/* ---------------- small pieces ---------------- */
+const pill = (text, cls = '') => text ? '<span class="pill ' + cls + '">' + esc(text) + '</span>' : '';
+function duePill(d) { if (!d) return ''; const t = todayStr(); if (d < t) return pill('Overdue · ' + fmtDay(d), 'due'); if (d === t) return pill('Today', 'today'); return pill(fmtDay(d)); }
+const item = (act, id, title, sub, right = '') => '<button class="item" data-act="' + act + '" data-id="' + esc(id) + '"><span class="item-main"><span class="item-t">' + esc(title) + '</span>' + (sub ? '<span class="item-s">' + esc(sub) + '</span>' : '') + '</span>' + right + '<span class="chev" aria-hidden="true">›</span></button>';
+const head = (eyebrow, title, sub, key, actions = '') => '<div class="vhead" data-lkey="' + key + '"><div class="vhead-h"><div><span class="eyebrow">' + eyebrow + '</span><h2>' + title + '</h2></div>' + listenBtn(key, title) + '</div>' + (sub ? '<p class="lede">' + sub + '</p>' : '') + actions + '</div>';
+const emptyBox = (title, text, btn = '') => '<div class="empty"><span class="empty-mark" aria-hidden="true"><svg viewBox="0 0 48 48"><rect x="7" y="12" width="34" height="26" rx="3"/><path d="M7 22h34M21 22v5h6v-5"/><path d="M16 12V9h16v3"/></svg></span><h3>' + title + '</h3><p>' + text + '</p>' + btn + '</div>';
+const backBtn = (to, label) => '<button class="back" data-act="go" data-view="' + to + '">‹ ' + label + '</button>';
+const seekerName = q => { const s = q.seekerId && seekerBy(q.seekerId); return s ? s.name : (q.seeker || ''); };
+const lineName = id => { const l = PLAYBOOK.lines.find(x => x.id === id); return l ? l.name : ''; };
+const openQuests = () => ST.data.quests.filter(q => q.stage !== lastStage(qStages()));
 
-function render() {
-  const app = $('#app'), tabs = $('#tabs'), lock = $('#btn-lock');
-  if (!KEY() || !ST.unlocked) {
-    if (KEY() && !ST.loaded) { app.innerHTML = '<p class="muted" style="text-align:center;margin-top:20vh">Opening your workspace…</p>'; tabs.hidden = true; return; }
-    app.innerHTML = lockedHtml(); tabs.hidden = true; lock.hidden = true; paintState(); return;
-  }
-  if (!ST.data) ST.data = emptyBuyers();
-  tabs.hidden = false; lock.hidden = false;
-  let html = '';
-  if (ST.view === 'buyer') html = buyerHtml(buyerBy(ST.open));
-  else if (ST.view === 'pipeline') html = pipelineHtml();
-  else if (ST.view === 'prospects') html = prospectsHtml();
-  else if (ST.view === 'inbox') html = inboxHtml();
-  else html = todayHtml();
-  const active = document.activeElement, keepId = active && active.id, sel = keepId && 'selectionStart' in active ? active.selectionStart : null;
-  app.innerHTML = html;
-  if (keepId && (keepId === 'q' || keepId === 'pq')) { const el = document.getElementById(keepId); if (el) { el.focus(); try { el.setSelectionRange(sel, sel); } catch (e) { } } }
-  const main = ST.view === 'buyer' ? 'pipeline' : ST.view;
-  tabs.querySelectorAll('button').forEach(b => { if (b.dataset.view === main) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
-  const n = (ST.inbox || []).length, badge = $('#inbox-n'); badge.hidden = !n; badge.textContent = n;
-  paintState(); Listen.refresh();
+/* ---------------- today ---------------- */
+function nextAction() {
+  const d = ST.data, t = todayStr();
+  const waiting = (ST.inbox || []).length;
+  if (waiting) return { title: waiting === 1 ? 'One enquiry is waiting' : waiting + ' enquiries are waiting', text: waiting === 1 ? 'Read it and decide whether to take it on as a quest.' : 'Read them and decide which to take on as quests.', btn: 'Open enquiries', act: 'go', view: 'enquiries' };
+  const due = [...d.quests.filter(q => q.followUp && q.followUp <= t && q.stage !== lastStage(qStages())).map(q => ({ kind: 'quest', x: q })), ...d.seekers.filter(s => s.followUp && s.followUp <= t).map(s => ({ kind: 'person', x: s }))];
+  if (due.length) { const f = due[0]; return f.kind === 'quest' ? { title: 'Follow up: ' + f.x.title, text: f.x.next || 'This quest is due a follow-up.', btn: 'Open the quest', act: 'quest', id: f.x.id } : { title: 'Follow up with ' + f.x.name, text: f.x.followNote || 'You planned to be in touch.', btn: 'Open', act: 'person', id: f.x.id }; }
+  const noNext = openQuests().find(q => !q.next);
+  if (noNext) return { title: 'Decide the next step for “' + noNext.title + '”', text: 'A quest moves when its next step is written down.', btn: 'Open the quest', act: 'quest', id: noNext.id };
+  const withNext = openQuests().find(q => q.next);
+  if (withNext) return { title: withNext.next, text: 'Next step on “' + withNext.title + '”.', btn: 'Open the quest', act: 'quest', id: withNext.id };
+  if (!d.quests.length) return { title: 'Write down your first quest', text: 'A quest is something someone is hunting for, or an experience they want. Start with one you would enjoy chasing.', btn: 'Add a quest', act: 'addquest' };
+  const g = d.gatherings.find(x => x.status !== 'held');
+  if (g) return { title: 'Plan the guest mix for “' + g.title + '”', text: 'A good table mixes people from different worlds.', btn: 'Open the gathering', act: 'gathering', id: g.id };
+  return { title: 'Pick a line of work to try this week', text: 'The playbook sets out what a day looks like and what to say.', btn: 'Open the playbook', act: 'go', view: 'playbook' };
 }
+function viewToday() {
+  const d = ST.data, n = nextAction(), t = todayStr();
+  const settled = d.quests.filter(q => q.stage === lastStage(qStages())).length;
+  const upcoming = d.gatherings.filter(g => g.status !== 'held' && (!g.date || g.date >= t)).sort((a, b) => (a.date || '9').localeCompare(b.date || '9'));
+  const finds = d.discoveries.slice().sort((a, b) => (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || '')).slice(0, 3);
+  let h = head('Today', 'What needs you now', 'One thing at a time. Quests, gatherings and the people behind them live here; places and finds live in the atlas.', 'sc:today');
+  h += '<section class="next"><span class="eyebrow">Next</span><h3>' + esc(n.title) + '</h3><p>' + esc(n.text) + '</p><button class="btn primary" data-act="' + n.act + '"' + (n.view ? ' data-view="' + n.view + '"' : '') + (n.id ? ' data-id="' + esc(n.id) + '"' : '') + '>' + esc(n.btn) + '</button></section>';
+  h += '<div class="stats"><span><b>' + openQuests().length + '</b> open quests</span><span><b>' + settled + '</b> settled</span><span><b>' + d.gatherings.filter(g => g.status !== 'held').length + '</b> gatherings planned</span><span><b>' + d.discoveries.length + '</b> finds logged</span></div>';
+  if (d.quests.length) h += '<div class="progress" aria-hidden="true"><i style="width:' + Math.round(settled / d.quests.length * 100) + '%"></i></div>';
+  const oq = openQuests().slice(0, 4);
+  if (oq.length) h += '<section class="block"><div class="block-h"><h3>Open quests</h3><button class="linkbtn" data-act="go" data-view="quests">See all</button></div><div class="list">' + oq.map(q => item('quest', q.id, q.title, [seekerName(q), q.next].filter(Boolean).join(' · '), duePill(q.followUp) || pill(stageName(qStages(), q.stage)))).join('') + '</div></section>';
+  if (upcoming.length) h += '<section class="block"><div class="block-h"><h3>Gatherings ahead</h3><button class="linkbtn" data-act="go" data-view="gatherings">See all</button></div><div class="list">' + upcoming.slice(0, 3).map(g => item('gathering', g.id, g.title, [g.date ? fmtDay(g.date) : 'No date yet', g.place, guestMix(g)].filter(Boolean).join(' · '))).join('') + '</div></section>';
+  if (finds.length) h += '<section class="block"><div class="block-h"><h3>Latest finds from the atlas</h3><button class="linkbtn" data-act="go" data-view="finds">See all</button></div><div class="list">' + finds.map(f => '<div class="item static"><span class="item-main"><span class="item-t">' + esc(f.title) + '</span><span class="item-s">' + esc([f.town, f.country].filter(Boolean).join(', ')) + '</span></span>' + pill(DISC_STATUS[f.status] || 'Noted') + '</div>').join('') + '</div></section>';
+  h += enquiryLinkCard();
+  return h;
+}
+const enquiryLinkCard = () => '<section class="linkcard" data-lkey="sc:enqcard"><div class="block-h"><h3>Your enquiry page</h3>' + listenBtn('sc:enqcard', 'enquiry page') + '</div><p class="muted small">Send this link to someone who is hunting for something, wants an experience, makes things, or would like to join a gathering. Their note waits in Enquiries until you accept it.</p><div class="copylink"><code>' + esc(ENQUIRY_URL.replace(/^https?:\/\//, '')) + '</code><button class="btn small" data-act="copylink">Copy link</button></div></section>';
 
-/* ---------------- forms ---------------- */
-function tradeChecks(b) {
-  const has = t => (b.trades || []).some(x => x.kind === t.kind && x.id === t.id);
-  return ST.cats.map(c => { const inds = ST.inds.filter(i => i.sector === c.id); return '<fieldset><legend><label><input type="checkbox" name="t" value="cat:' + esc(c.id) + '"' + (has({ kind: 'cat', id: c.id }) ? ' checked' : '') + '> <b>' + esc(c.name) + '</b> (whole type)</label></legend>' +
-    inds.map(i => '<label><input type="checkbox" name="t" value="ind:' + esc(i.id) + '"' + (has({ kind: 'ind', id: i.id }) ? ' checked' : '') + '> ' + esc(i.title) + '</label>').join('') + '</fieldset>'; }).join('');
+/* ---------------- quests ---------------- */
+function viewQuests() {
+  const all = ST.data.quests, last = lastStage(qStages());
+  let list = all.filter(q => ST.filter === 'all' ? true : ST.filter === 'settled' ? q.stage === last : q.stage !== last);
+  if (ST.q) { const s = ST.q.toLowerCase(); list = list.filter(q => [q.title, q.brief, q.seeker, seekerName(q), q.where].join(' ').toLowerCase().includes(s)); }
+  let h = head('Quests', 'What people are hunting for', 'Each quest is a brief: an object to find, a maker to meet, a place to get into, or an experience to arrange.', 'sc:quests', '<div class="row"><button class="btn primary" data-act="addquest">+ Add a quest</button></div>');
+  if (all.length) h += '<div class="toolbar"><input type="search" id="q" placeholder="Search quests…" value="' + esc(ST.q) + '" aria-label="Search quests"><div class="seg" role="group" aria-label="Show">' + [['open', 'Open'], ['settled', 'Settled'], ['all', 'All']].map(f => '<button class="segbtn" data-act="filter" data-f="' + f[0] + '" aria-pressed="' + (ST.filter === f[0]) + '">' + f[1] + '</button>').join('') + '</div></div>';
+  h += list.length ? '<div class="list">' + list.map(q => item('quest', q.id, q.title, [seekerName(q), lineName(q.line), q.where].filter(Boolean).join(' · '), duePill(q.followUp) || pill(stageName(qStages(), q.stage)))).join('') + '</div>'
+    : emptyBox(all.length ? 'Nothing here' : 'No quests yet', all.length ? 'Try another filter or search.' : 'Write down the first thing someone wants found, made or arranged.', all.length ? '' : '<button class="btn primary" data-act="addquest">+ Add a quest</button>');
+  return h;
 }
-const triSel = (name, label, v) => '<label class="field"><span>' + label + '</span><select name="' + name + '">' + ['', 'yes', 'no', 'maybe'].map(x => '<option value="' + x + '"' + ((v || '') === x ? ' selected' : '') + '>' + TRI_LABEL[x] + '</option>').join('') + '</select></label>';
-function buyerForm(b) {
-  const isNew = !b; b = b || { trades: [], locations: [] };
-  dialog('<h2>' + (isNew ? 'Add a buyer' : 'Edit buyer') + '</h2>' +
-    '<label class="field"><span>Name</span><input type="text" name="name" value="' + esc(b.name || '') + '" required></label>' +
-    '<label class="field"><span>Contact (phone, email or how you met)</span><input type="text" name="contact" value="' + esc(b.contact || '') + '"></label>' +
-    '<div class="field"><span>Trades wanted</span><div class="tradepick">' + tradeChecks(b) + '</div></div>' +
-    '<div class="two"><label class="field"><span>Budget from (£)</span><input type="text" name="bmin" inputmode="decimal" value="' + esc(b.budgetMin != null ? b.budgetMin : '') + '" placeholder="e.g. 250k"></label><label class="field"><span>Budget to (£)</span><input type="text" name="bmax" inputmode="decimal" value="' + esc(b.budgetMax != null ? b.budgetMax : '') + '" placeholder="e.g. 1m"></label></div>' +
-    '<label class="field"><span>Locations (separate with commas)</span><input type="text" name="locations" value="' + esc((b.locations || []).join(', ')) + '" placeholder="e.g. Edinburgh, Scotland, Anywhere in the UK"></label>' +
-    '<div class="two"><label class="field"><span>Operator or investor</span><select name="role">' + ['', 'operator', 'investor', 'both'].map(x => '<option value="' + x + '"' + ((b.role || '') === x ? ' selected' : '') + '>' + (x ? ROLE_LABEL[x] : 'Not known yet') + '</option>').join('') + '</select></label>' +
-    '<label class="field"><span>Funding</span><select name="funding">' + ['', 'self', 'investors', 'loan', 'mixed'].map(x => '<option value="' + x + '"' + ((b.funding || '') === x ? ' selected' : '') + '>' + (x ? FUND_LABEL[x] : 'Not known yet') + '</option>').join('') + '</select></label></div>' +
-    triSel('runs', 'Would run it day to day', b.runsDayToDay) + triSel('keepName', 'Plans to keep the name', b.keepName) + triSel('keepCraft', 'Plans to keep the craft', b.keepCraft) + triSel('keepStaff', 'Plans to keep the staff', b.keepStaff) +
-    '<label class="checks" style="margin-top:12px"><span style="display:inline-flex;gap:7px;align-items:center"><input type="checkbox" name="funds"' + (b.fundsChecked ? ' checked' : '') + '> Funds checked</span></label>' +
-    '<label class="field"><span>Where they came from</span><input type="text" name="source" value="' + esc(b.source || '') + '" placeholder="e.g. met at a trade fair"></label>' +
-    '<label class="field"><span>Background</span><textarea name="background" rows="2">' + esc(b.background || '') + '</textarea></label>' +
-    '<label class="field"><span>Plans for the name and staff</span><textarea name="plans" rows="2">' + esc(b.plans || '') + '</textarea></label>' +
-    '<label class="field"><span>Notes</span><textarea name="notes" rows="3">' + esc(b.notes || '') + '</textarea></label>' +
-    '<div class="btns"><button value="cancel" class="btn" formnovalidate>Cancel</button><button value="ok" class="btn primary">Save</button></div>',
-    f => {
-      const mn = parseMoney(f.bmin.value), mx = parseMoney(f.bmax.value);
-      if (Number.isNaN(mn) || Number.isNaN(mx)) { toast('Budget should be a number, like 250000 or 250k'); return false; }
-      const trades = [...f.querySelectorAll('input[name=t]:checked')].map(i => { const [kind, id] = i.value.split(':'); return { kind, id }; });
-      const vals = { name: f.name.value.trim(), contact: f.contact.value.trim(), trades, budgetMin: mn, budgetMax: mx, locations: f.locations.value.split(',').map(s => s.trim()).filter(Boolean), role: f.role.value, funding: f.funding.value, runsDayToDay: f.runs.value, keepName: f.keepName.value, keepCraft: f.keepCraft.value, keepStaff: f.keepStaff.value, fundsChecked: f.funds.checked, source: f.source.value.trim(), background: f.background.value.trim(), plans: f.plans.value.trim(), notes: f.notes.value.trim(), updatedAt: nowIso() };
-      if (isNew) { const nb = { id: 'b' + uid(), createdAt: nowIso(), status: 'prospect', ...vals }; addLog(nb, 'Added'); ST.data.buyers.push(nb); commit(); go('buyer', { open: nb.id }); }
-      else { Object.assign(b, vals); b.updatedAt = nowIso(); commit(); }
-      toast('Saved'); return true;
+function viewQuest() {
+  const q = questBy(ST.open); if (!q) return backBtn('quests', 'Quests') + emptyBox('Quest not found', 'It may have been removed.');
+  const stages = qStages(), finds = ST.data.discoveries.filter(f => f.questId === q.id), comms = ST.data.commissions.filter(c => c.questId === q.id);
+  let h = backBtn('quests', 'Quests');
+  h += '<article class="detail" data-lkey="quest:' + esc(q.id) + '"><div class="vhead-h"><div><span class="eyebrow">Quest</span><h2>' + esc(q.title) + '</h2></div>' + listenBtn('quest:' + q.id, q.title) + '</div>';
+  h += '<p class="meta">' + [seekerName(q) ? 'For ' + esc(seekerName(q)) : '', esc(lineName(q.line)), q.where ? esc(q.where) : ''].filter(Boolean).join(' · ') + '</p>';
+  h += '<div class="stages" role="group" aria-label="Stage">' + stages.map(s => '<button class="stage" data-act="qstage" data-id="' + esc(q.id) + '" data-stage="' + esc(s.id) + '" aria-pressed="' + ((q.stage || stages[0].id) === s.id) + '">' + esc(s.name) + '</button>').join('') + '</div>';
+  if (q.next) h += '<div class="next small-next"><span class="eyebrow">Next step</span><p>' + esc(q.next) + '</p>' + (q.followUp ? duePill(q.followUp) : '') + '</div>';
+  if (q.brief) h += '<h3>The brief</h3><p class="pre">' + esc(q.brief) + '</p>';
+  const facts = [['Budget, in their words', q.budget], ['Needed by', fmtDay(q.by)], ['Fee noted', q.fee], ['Came from', q.source]].filter(x => x[1]);
+  if (facts.length) h += '<dl class="facts">' + facts.map(x => '<dt>' + x[0] + '</dt><dd>' + esc(x[1]) + '</dd>').join('') + '</dl>';
+  if (q.notes) h += '<h3>Notes</h3><p class="pre">' + esc(q.notes) + '</p>';
+  h += '</article>';
+  h += '<div class="row"><button class="btn" data-act="editquest" data-id="' + esc(q.id) + '">Edit quest</button><button class="btn" data-act="addcomm" data-quest="' + esc(q.id) + '">+ Commission</button></div>';
+  if (finds.length) h += '<section class="block"><h3>Finds for this quest</h3><div class="list">' + finds.map(f => '<div class="item static"><span class="item-main"><span class="item-t">' + esc(f.title) + '</span><span class="item-s">' + esc([f.town, f.note].filter(Boolean).join(' · ')) + '</span></span>' + pill(DISC_STATUS[f.status] || '') + '</div>').join('') + '</div></section>';
+  if (comms.length) h += '<section class="block"><h3>Commissions</h3><div class="list">' + comms.map(c => item('commission', c.id, c.title, [c.maker, c.fee].filter(Boolean).join(' · '), pill(stageName(cStages(), c.stage)))).join('') + '</div></section>';
+  if (q.log && q.log.length) h += '<section class="block"><h3>History</h3><ul class="log">' + q.log.slice().reverse().map(l => '<li><span>' + esc(String(l.at || '').slice(0, 10)) + '</span> ' + esc(l.text) + '</li>').join('') + '</ul></section>';
+  return h;
+}
+function questForm(q) {
+  const isNew = !q; q = q || { stage: qStages()[0].id };
+  const people = [['', 'Nobody yet']].concat(ST.data.seekers.map(s => [s.id, s.name + (s.org ? ' · ' + s.org : '')]));
+  const lines = [['', 'Not chosen']].concat(PLAYBOOK.lines.map(l => [l.id, l.name]));
+  dialog('<h2>' + (isNew ? 'Add a quest' : 'Edit quest') + '</h2>' +
+    field('What are they looking for?', 'title', q.title, 'maxlength="200" required placeholder="e.g. A 1920s travelling desk"') +
+    '<div class="fgrid">' + select('Who is it for?', 'seekerId', people, q.seekerId || '') + field('Or a name', 'seeker', q.seekerId ? '' : q.seeker, 'maxlength="160"') + '</div>' +
+    area('The brief', 'brief', q.brief, 4, 'What they want, why, and anything that matters to them') +
+    '<div class="fgrid">' + select('Line of work', 'line', lines, q.line || '') + field('Where', 'where', q.where, 'maxlength="200"') + '</div>' +
+    '<div class="fgrid">' + field('Budget, in their words', 'budget', q.budget, 'maxlength="120"') + field('Needed by', 'by', q.by, 'type="date"') + '</div>' +
+    field('Next step', 'next', q.next, 'maxlength="400" placeholder="e.g. Ask three dealers on the atlas"') +
+    '<div class="fgrid">' + field('Follow up on', 'followUp', q.followUp, 'type="date"') + field('Fee noted', 'fee', q.fee, 'maxlength="120" placeholder="What was agreed"') + '</div>' +
+    select('Stage', 'stage', qStages().map(s => [s.id, s.name]), q.stage || qStages()[0].id) +
+    area('Notes', 'notes', q.notes, 3) +
+    formBtns(isNew ? '' : 'quest:' + q.id), f => {
+      const title = val(f, 'title'); if (!title) { toast('Give the quest a short title.'); return false; }
+      const o = { title, seekerId: val(f, 'seekerId'), seeker: val(f, 'seeker'), brief: val(f, 'brief'), line: val(f, 'line'), where: val(f, 'where'), budget: val(f, 'budget'), by: val(f, 'by'), next: val(f, 'next'), followUp: val(f, 'followUp'), fee: val(f, 'fee'), stage: val(f, 'stage'), notes: val(f, 'notes'), updatedAt: nowIso() };
+      if (isNew) { const nq = { id: uid('q'), ...o, source: '', log: [], createdAt: nowIso() }; ST.data.quests.push(nq); commit(); go('quest', { open: nq.id }); }
+      else { if (o.stage !== q.stage) (q.log = q.log || []).push({ at: nowIso(), text: 'Moved to ' + stageName(qStages(), o.stage) }); Object.assign(q, o); commit(); }
     });
 }
 
-/* ---------------- events ---------------- */
-async function copyLink() {
-  try { await navigator.clipboard.writeText(SIGNUP_URL); toast('Sign-up link copied'); }
-  catch (e) { dialog('<h2>Sign-up link</h2><input type="text" readonly value="' + esc(SIGNUP_URL) + '" onclick="this.select()"><div class="btns"><button value="ok" class="btn primary">Done</button></div>'); }
+/* ---------------- gatherings ---------------- */
+function worlds(g) { return [...new Set((g.guests || []).map(x => (x.world || '').trim()).filter(Boolean))]; }
+function guestMix(g) { const n = (g.guests || []).length; if (!n) return 'No guests yet'; const w = worlds(g).length; return n + (n === 1 ? ' guest' : ' guests') + (w ? ' from ' + w + (w === 1 ? ' world' : ' worlds') : ''); }
+function viewGatherings() {
+  const list = ST.data.gatherings.slice().sort((a, b) => (a.date || '9').localeCompare(b.date || '9'));
+  let h = head('Gatherings', 'Tables worth sitting at', 'Plan a dinner or salon, and check the mix: people from different worlds who would not otherwise meet.', 'sc:gath', '<div class="row"><button class="btn primary" data-act="addgath">+ Plan a gathering</button></div>');
+  h += list.length ? '<div class="list">' + list.map(g => item('gathering', g.id, g.title, [g.date ? fmtDay(g.date) : 'No date yet', g.place, guestMix(g)].filter(Boolean).join(' · '), pill(nameOf(GATH_STATUS, g.status || 'idea')))).join('') + '</div>'
+    : emptyBox('No gatherings yet', 'Start with an idea: a theme, a surprising room, and twelve people who should know each other.', '<button class="btn primary" data-act="addgath">+ Plan a gathering</button>');
+  return h;
 }
-document.addEventListener('click', async e => {
-  const tb = e.target.closest('#tabs button'); if (tb) { go(tb.dataset.view, { filter: tb.dataset.view === 'pipeline' ? ST.filter : ST.filter }); return; }
-  const a = e.target.closest('[data-act]'); if (!a) return;
-  const act = a.dataset.act, id = a.dataset.id, b = id ? buyerBy(id) : null;
-  switch (act) {
-    case 'view': go(a.dataset.view); if (a.dataset.view === 'inbox') loadInbox(); break;
-    case 'filter': ST.filter = a.dataset.filter; go('pipeline'); break;
-    case 'buyer': go('buyer', { open: id }); break;
-    case 'addbuyer': buyerForm(null); break;
-    case 'editbuyer': if (b) buyerForm(b); break;
-    case 'copylink': copyLink(); break;
-    case 'status': if (b && b.status !== a.dataset.status) { b.status = a.dataset.status; b.updatedAt = nowIso(); addLog(b, 'Moved to ' + pipeName(b.status)); commit(); } break;
-    case 'savedate': if (b) { const v = $('#fdate').value; b.followUp = v || ''; b.updatedAt = nowIso(); if (v) addLog(b, 'Follow-up set for ' + fmtDay(v)); commit(); toast('Follow-up saved'); } break;
-    case 'cleardate': if (b) { b.followUp = ''; commit(); } break;
-    case 'savenote': if (b) { b.followNote = $('#fnote').value.trim(); b.updatedAt = nowIso(); commit(); toast('Note saved'); } break;
-    case 'donefollow': if (b) { b.followUp = addDays(7); b.updatedAt = nowIso(); addLog(b, 'Followed up' + (b.followNote ? ': ' + b.followNote : '')); commit(); toast('Logged. Next follow-up in a week.'); } break;
-    case 'shortlist': {
-      if (!b) break; const biz = a.dataset.biz;
-      if (!ST.data.deals.some(d => d.buyerId === b.id && d.businessId === biz)) { ST.data.deals.push({ id: 'd' + uid(), buyerId: b.id, businessId: biz, stage: ST.data.stages[0].id, note: '', history: [{ stage: ST.data.stages[0].id, at: nowIso() }], createdAt: nowIso(), updatedAt: nowIso() }); addLog(b, 'Shortlisted an introduction'); commit(); toast('Shortlisted. Track it on the map’s Buyers tab.'); }
-      break; }
-    case 'addprospect': {
-      const p = ST.prospects && ST.prospects.items.find(x => x.id === id); if (!p || prospectAdded(p)) break;
-      const nb = { id: 'b' + uid(), name: p.name, contact: p.contact, trades: (p.trades || []).map(t => ({ ...t })), budgetMin: null, budgetMax: null, locations: (p.locations || []).slice(), runsDayToDay: '', keepName: '', keepCraft: '', keepStaff: '', fundsChecked: false, source: 'Prospects list', notes: 'What they look for: ' + p.criteria + '\nTheir record: ' + p.record, createdAt: nowIso(), updatedAt: nowIso(), status: 'prospect', followUp: '', followNote: '', prospectId: p.id, website: p.website };
-      addLog(nb, 'Added from Prospects'); ST.data.buyers.push(nb); commit(); toast('Added to your pipeline'); break; }
-    case 'delbuyer': {
-      if (!b) break; const n = ST.data.deals.filter(d => d.buyerId === id).length;
-      const ok = await askConfirm('Delete “' + (b.name || 'this buyer') + '”?', (n ? 'Their ' + n + ' introduction' + (n === 1 ? '' : 's') + ' on the map will be removed too. ' : '') + 'This removes the buyer from Legacy Buyers and the map’s Buyers tab.');
-      if (!ok) break; ST.data.buyers = ST.data.buyers.filter(x => x.id !== id); ST.data.deals = ST.data.deals.filter(d => d.buyerId !== id); commit({ quiet: true }); go('pipeline'); toast('Buyer deleted'); break; }
-    case 'approve': {
-      const s = (ST.inbox || []).find(x => x.id === id); if (!s) break;
-      a.disabled = true;
-      try {
-        const r = await fetch(SYNC_URL + '/intake/approve', { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers() }, body: JSON.stringify({ id }) });
-        if (!r.ok) throw new Error('HTTP ' + r.status);
-        const j = await r.json(); ST.inbox = ST.inbox.filter(x => x.id !== id);
-        if (!ST.dirty) { ST.loaded = false; await load(true); }
-        toast('Approved and added to your pipeline'); if (j.buyerId && buyerBy(j.buyerId)) go('buyer', { open: j.buyerId }); else render();
-      } catch (err) { toast('Could not approve just now. Try again.'); a.disabled = false; }
-      break; }
-    case 'decline': {
-      const s = (ST.inbox || []).find(x => x.id === id); if (!s) break;
-      const ok = await askConfirm('Decline “' + s.name + '”?', 'This deletes their sign-up. It cannot be undone.', 'Decline');
-      if (!ok) break;
-      try { const r = await fetch(SYNC_URL + '/intake/decline', { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers() }, body: JSON.stringify({ id }) }); if (!r.ok) throw new Error(); ST.inbox = ST.inbox.filter(x => x.id !== id); render(); toast('Sign-up declined'); }
-      catch (err) { toast('Could not decline just now. Try again.'); }
-      break; }
-    case 'usetheirs': if (ST.conflict) { ST.data = ST.conflict.data; ST.rev = ST.conflict.rev; ST.conflict = null; ST.dirty = false; saveLocal(); render(); } break;
-    case 'keepmine': if (ST.conflict) { const ok = await askConfirm('Keep this device’s version?', 'This replaces the newer buyer changes saved from the other device.', 'Keep mine', false); if (!ok) break; ST.rev = ST.conflict.rev; ST.conflict = null; ST.dirty = true; push(true); } break;
+function viewGathering() {
+  const g = ST.data.gatherings.find(x => x.id === ST.open); if (!g) return backBtn('gatherings', 'Gatherings') + emptyBox('Gathering not found', 'It may have been removed.');
+  const guests = g.guests || [], w = worlds(g), confirmed = guests.filter(x => x.confirmed).length;
+  let h = backBtn('gatherings', 'Gatherings');
+  h += '<article class="detail" data-lkey="gath:' + esc(g.id) + '"><div class="vhead-h"><div><span class="eyebrow">Gathering · ' + esc(nameOf(GATH_STATUS, g.status || 'idea')) + '</span><h2>' + esc(g.title) + '</h2></div>' + listenBtn('gath:' + g.id, g.title) + '</div>';
+  h += '<p class="meta">' + [g.date ? esc(fmtDay(g.date)) : 'No date yet', esc(g.place)].filter(Boolean).join(' · ') + '</p>';
+  if (g.theme) h += '<p class="pre">' + esc(g.theme) + '</p>';
+  h += '<div class="mix"><div><b>' + guests.length + '</b><span>' + (guests.length === 1 ? 'guest' : 'guests') + '</span></div><div><b>' + w.length + '</b><span>' + (w.length === 1 ? 'world' : 'worlds') + '</span></div><div><b>' + confirmed + '</b><span>confirmed</span></div></div>';
+  if (w.length) h += '<div class="chips">' + w.map(x => '<span class="chip static">' + esc(x) + ' <small>' + guests.filter(y => (y.world || '').trim() === x).length + '</small></span>').join('') + '</div>';
+  if (guests.length && w.length < 3) h += '<p class="hint">The mix is narrow so far. A table comes alive when at least three different worlds are represented.</p>';
+  if (g.fee) h += '<p class="meta">Fee noted: ' + esc(g.fee) + '</p>';
+  if (g.notes) h += '<h3>Notes</h3><p class="pre">' + esc(g.notes) + '</p>';
+  h += '</article>';
+  h += '<section class="block"><div class="block-h"><h3>Guest list</h3><button class="btn small" data-act="addguest" data-id="' + esc(g.id) + '">+ Add a guest</button></div>';
+  h += guests.length ? '<ul class="guests">' + guests.map(x => '<li><label class="switchrow"><input type="checkbox" class="switch" data-guest-ok="' + esc(x.id) + '" data-id="' + esc(g.id) + '"' + (x.confirmed ? ' checked' : '') + ' aria-label="Confirmed"><span class="g-main"><b>' + esc(x.name) + '</b>' + (x.world ? '<small>' + esc(x.world) + '</small>' : '') + (x.note ? '<small class="muted">' + esc(x.note) + '</small>' : '') + '</span></label><button class="mini" data-act="editguest" data-id="' + esc(g.id) + '" data-guest="' + esc(x.id) + '">Edit</button></li>').join('') + '</ul>' : '<p class="muted small">No guests yet. Add people and note the world each comes from, such as bookbinding, architecture or wine.</p>';
+  h += '</section><div class="row"><button class="btn" data-act="editgath" data-id="' + esc(g.id) + '">Edit gathering</button></div>';
+  return h;
+}
+function gathForm(g) {
+  const isNew = !g; g = g || { status: 'idea' };
+  dialog('<h2>' + (isNew ? 'Plan a gathering' : 'Edit gathering') + '</h2>' + field('Name of the gathering', 'title', g.title, 'maxlength="200" required placeholder="e.g. Twelve strangers, one long table"') +
+    '<div class="fgrid">' + field('Date', 'date', g.date, 'type="date"') + field('Place', 'place', g.place, 'maxlength="200"') + '</div>' +
+    area('Theme or idea', 'theme', g.theme, 3, 'Why these people, and what makes the room surprising') +
+    '<div class="fgrid">' + select('Status', 'status', GATH_STATUS, g.status || 'idea') + field('Fee noted', 'fee', g.fee, 'maxlength="120"') + '</div>' +
+    area('Notes', 'notes', g.notes, 3) + formBtns(isNew ? '' : 'gath:' + g.id), f => {
+      const title = val(f, 'title'); if (!title) { toast('Give the gathering a name.'); return false; }
+      const o = { title, date: val(f, 'date'), place: val(f, 'place'), theme: val(f, 'theme'), status: val(f, 'status'), fee: val(f, 'fee'), notes: val(f, 'notes'), updatedAt: nowIso() };
+      if (isNew) { const ng = { id: uid('g'), ...o, guests: [], createdAt: nowIso() }; ST.data.gatherings.push(ng); commit(); go('gathering', { open: ng.id }); }
+      else { Object.assign(g, o); commit(); }
+    });
+}
+function guestForm(g, x) {
+  const isNew = !x; x = x || {};
+  const people = [['', 'Not linked']].concat(ST.data.seekers.map(s => [s.id, s.name]));
+  dialog('<h2>' + (isNew ? 'Add a guest' : 'Edit guest') + '</h2>' + field('Name', 'name', x.name, 'maxlength="120" required') +
+    field('Their world', 'world', x.world, 'maxlength="120" placeholder="e.g. rare books, architecture, wine" list="worlds"') + '<datalist id="worlds">' + [...new Set(ST.data.gatherings.flatMap(worlds))].map(w => '<option value="' + esc(w) + '">').join('') + '</datalist>' +
+    select('Link to someone in People', 'seekerId', people, x.seekerId || '') + area('Note', 'note', x.note, 2, 'Why invite them, or who they should sit beside') +
+    '<label class="switchrow"><input type="checkbox" class="switch" name="confirmed"' + (x.confirmed ? ' checked' : '') + '><span>Confirmed</span></label>' +
+    formBtns(isNew ? '' : 'guest:' + g.id + ':' + x.id, isNew ? 'Add' : 'Save'), f => {
+      const name = val(f, 'name'); if (!name) { toast('Add the guest\'s name.'); return false; }
+      const o = { name, world: val(f, 'world'), seekerId: val(f, 'seekerId'), note: val(f, 'note'), confirmed: !!f.elements.confirmed.checked };
+      g.guests = g.guests || [];
+      if (isNew) g.guests.push({ id: uid('u'), ...o }); else Object.assign(x, o);
+      g.updatedAt = nowIso(); commit();
+    });
+}
+
+/* ---------------- people ---------------- */
+function viewPeople() {
+  let list = ST.data.seekers.slice().sort((a, b) => a.name.localeCompare(b.name));
+  if (ST.kind) list = list.filter(s => s.kind === ST.kind);
+  if (ST.q) { const s = ST.q.toLowerCase(); list = list.filter(x => [x.name, x.org, x.interests, x.notes].join(' ').toLowerCase().includes(s)); }
+  let h = head('People', 'Seekers, patrons and hosts', 'The people who want something found, who fund or commission work, and who open their doors.', 'sc:people', '<div class="row"><button class="btn primary" data-act="addperson">+ Add a person</button></div>');
+  if (ST.data.seekers.length) {
+    h += '<div class="toolbar"><input type="search" id="q" placeholder="Search people…" value="' + esc(ST.q) + '" aria-label="Search people"></div>';
+    h += '<div class="chips"><button class="chip" data-act="kind" data-kind="" aria-pressed="' + (!ST.kind) + '">All</button>' + SEEKER_KINDS.filter(k => ST.data.seekers.some(s => s.kind === k[0])).map(k => '<button class="chip" data-act="kind" data-kind="' + k[0] + '" aria-pressed="' + (ST.kind === k[0]) + '">' + k[1] + '</button>').join('') + '</div>';
   }
+  h += list.length ? '<div class="list">' + list.map(s => item('person', s.id, s.name, [nameOf(SEEKER_KINDS, s.kind, ''), s.org, s.interests].filter(Boolean).join(' · '), duePill(s.followUp))).join('') + '</div>'
+    : emptyBox(ST.data.seekers.length ? 'Nobody matches' : 'No people yet', ST.data.seekers.length ? 'Try another filter.' : 'Add the first client, patron, host or maker you meet.', ST.data.seekers.length ? '' : '<button class="btn primary" data-act="addperson">+ Add a person</button>');
+  h += '<p class="muted small" style="margin-top:14px">Looking for organisations that commission this kind of work? See <button class="linkbtn" data-act="go" data-view="commissioners">Commissioners</button>.</p>';
+  return h;
+}
+function viewPerson() {
+  const s = seekerBy(ST.open); if (!s) return backBtn('people', 'People') + emptyBox('Not found', 'This person may have been removed.');
+  const qs = ST.data.quests.filter(q => q.seekerId === s.id), cs = ST.data.commissions.filter(c => c.seekerId === s.id);
+  let h = backBtn('people', 'People');
+  h += '<article class="detail" data-lkey="person:' + esc(s.id) + '"><div class="vhead-h"><div><span class="eyebrow">' + esc(nameOf(SEEKER_KINDS, s.kind, 'Person')) + '</span><h2>' + esc(s.name) + '</h2></div>' + listenBtn('person:' + s.id, s.name) + '</div>';
+  if (s.org) h += '<p class="meta">' + esc(s.org) + '</p>';
+  if (s.interests) h += '<h3>Interests</h3><p class="pre">' + esc(s.interests) + '</p>';
+  const c = [];
+  if (s.email) c.push('<a href="mailto:' + esc(s.email) + '">' + esc(s.email) + '</a>');
+  if (s.phone) c.push('<a href="tel:' + esc(s.phone.replace(/[^\d+]/g, '')) + '">' + esc(s.phone) + '</a>');
+  if (s.website) c.push('<a href="' + esc(s.website) + '" target="_blank" rel="noopener">Website</a>');
+  if (s.contact) c.push(esc(s.contact));
+  if (c.length) h += '<h3>Contact</h3><p>' + c.join(' · ') + '</p>';
+  if (s.followUp) h += '<p>Follow up: ' + duePill(s.followUp) + (s.followNote ? ' ' + esc(s.followNote) : '') + '</p>';
+  if (s.notes) h += '<h3>Notes</h3><p class="pre">' + esc(s.notes) + '</p>';
+  h += '</article><div class="row"><button class="btn" data-act="editperson" data-id="' + esc(s.id) + '">Edit</button><button class="btn" data-act="addquest" data-seeker="' + esc(s.id) + '">+ Quest for them</button></div>';
+  if (qs.length) h += '<section class="block"><h3>Their quests</h3><div class="list">' + qs.map(q => item('quest', q.id, q.title, q.next, pill(stageName(qStages(), q.stage)))).join('') + '</div></section>';
+  if (cs.length) h += '<section class="block"><h3>Commissions</h3><div class="list">' + cs.map(x => item('commission', x.id, x.title, x.fee, pill(stageName(cStages(), x.stage)))).join('') + '</div></section>';
+  return h;
+}
+function personForm(s, preset) {
+  const isNew = !s; s = s || preset || { kind: 'client' };
+  dialog('<h2>' + (isNew ? 'Add a person' : 'Edit') + '</h2>' + field('Name', 'name', s.name, 'maxlength="160" required') +
+    '<div class="fgrid">' + select('Kind', 'kind', SEEKER_KINDS, s.kind || 'client') + field('Organisation', 'org', s.org, 'maxlength="160"') + '</div>' +
+    area('What they care about', 'interests', s.interests, 2, 'Crafts, places, objects or experiences they love') +
+    '<div class="fgrid">' + field('Email', 'email', s.email, 'type="email" maxlength="200"') + field('Phone', 'phone', s.phone, 'type="tel" maxlength="60"') + '</div>' +
+    '<div class="fgrid">' + field('Website', 'website', s.website, 'type="url" maxlength="300" placeholder="https://"') + field('Other contact route', 'contact', s.contact, 'maxlength="600"') + '</div>' +
+    '<div class="fgrid">' + field('Follow up on', 'followUp', s.followUp, 'type="date"') + field('Follow-up note', 'followNote', s.followNote, 'maxlength="600"') + '</div>' +
+    area('Notes', 'notes', s.notes, 3) + formBtns(isNew ? '' : 'person:' + s.id), f => {
+      const name = val(f, 'name'); if (!name) { toast('Add a name.'); return false; }
+      let website = val(f, 'website'); if (website && !/^https?:\/\//.test(website)) website = 'https://' + website;
+      const o = { name, kind: val(f, 'kind'), org: val(f, 'org'), interests: val(f, 'interests'), email: val(f, 'email'), phone: val(f, 'phone'), website, contact: val(f, 'contact'), followUp: val(f, 'followUp'), followNote: val(f, 'followNote'), notes: val(f, 'notes'), updatedAt: nowIso() };
+      if (isNew) { const ns = { id: uid('s'), ...o, prospectId: s.prospectId || '', log: [], createdAt: nowIso() }; ST.data.seekers.push(ns); commit(); go('person', { open: ns.id }); }
+      else { Object.assign(s, o); commit(); }
+    });
+}
+
+/* ---------------- pairings ---------------- */
+function viewPairings() {
+  const list = ST.data.pairings;
+  let h = backBtn('more', 'More') + head('Pairings', 'Unlikely collaborations', 'Two makers, places or trades that would never normally meet, and the idea that could bring them together.', 'sc:pair', '<div class="row"><button class="btn primary" data-act="addpair">+ Add a pairing</button></div>');
+  h += list.length ? '<div class="list">' + list.map(p => item('pairing', p.id, (p.a || '?') + ' × ' + (p.b || '?'), p.idea, pill(nameOf(PAIR_STATUS, p.status || 'idea')))).join('') + '</div>'
+    : emptyBox('No pairings yet', 'Think of a saddler and a speaker maker, or a bookbinder and a perfumer. Write down what they might make together.', '<button class="btn primary" data-act="addpair">+ Add a pairing</button>');
+  return h;
+}
+function viewPairing() {
+  const p = ST.data.pairings.find(x => x.id === ST.open); if (!p) return backBtn('pairings', 'Pairings') + emptyBox('Not found', 'This pairing may have been removed.');
+  let h = backBtn('pairings', 'Pairings');
+  h += '<article class="detail" data-lkey="pair:' + esc(p.id) + '"><div class="vhead-h"><div><span class="eyebrow">Pairing</span><h2>' + esc(p.a) + ' <span class="times">×</span> ' + esc(p.b) + '</h2></div>' + listenBtn('pair:' + p.id, p.a + ' and ' + p.b) + '</div>';
+  h += '<div class="stages" role="group" aria-label="Status">' + PAIR_STATUS.map(s => '<button class="stage" data-act="pstatus" data-id="' + esc(p.id) + '" data-stage="' + s[0] + '" aria-pressed="' + ((p.status || 'idea') === s[0]) + '">' + s[1] + '</button>').join('') + '</div>';
+  if (p.idea) h += '<h3>The idea</h3><p class="pre">' + esc(p.idea) + '</p>';
+  if (p.notes) h += '<h3>Notes</h3><p class="pre">' + esc(p.notes) + '</p>';
+  h += '</article><div class="row"><button class="btn" data-act="editpair" data-id="' + esc(p.id) + '">Edit pairing</button></div>';
+  return h;
+}
+function pairForm(p) {
+  const isNew = !p; p = p || { status: 'idea' };
+  dialog('<h2>' + (isNew ? 'Add a pairing' : 'Edit pairing') + '</h2><div class="fgrid">' + field('First maker or place', 'a', p.a, 'maxlength="160" required') + field('Second maker or place', 'b', p.b, 'maxlength="160" required') + '</div>' +
+    area('What could they make or do together?', 'idea', p.idea, 3) + select('Status', 'status', PAIR_STATUS, p.status || 'idea') + area('Notes', 'notes', p.notes, 3) + formBtns(isNew ? '' : 'pair:' + p.id), f => {
+      const a = val(f, 'a'), b = val(f, 'b'); if (!a || !b) { toast('Name both sides of the pairing.'); return false; }
+      const o = { a, b, idea: val(f, 'idea'), status: val(f, 'status'), notes: val(f, 'notes'), updatedAt: nowIso() };
+      if (isNew) { const np = { id: uid('p'), ...o, createdAt: nowIso() }; ST.data.pairings.push(np); commit(); go('pairing', { open: np.id }); } else { Object.assign(p, o); commit(); }
+    });
+}
+
+/* ---------------- commissions ---------------- */
+function viewCommissions() {
+  const list = ST.data.commissions;
+  let h = backBtn('more', 'More') + head('Commissions', 'Work in hand', 'Pieces and experiences being made or arranged, with the fee noted as agreed.', 'sc:comm', '<div class="row"><button class="btn primary" data-act="addcomm">+ Add a commission</button></div>');
+  h += list.length ? '<div class="list">' + list.map(c => { const s = c.seekerId && seekerBy(c.seekerId); return item('commission', c.id, c.title, [c.maker ? 'Made by ' + c.maker : '', s ? 'For ' + s.name : '', c.fee ? 'Fee: ' + c.fee : ''].filter(Boolean).join(' · '), duePill(c.due) || pill(stageName(cStages(), c.stage))); }).join('') + '</div>'
+    : emptyBox('No commissions yet', 'When a quest turns into something being made or arranged, track it here.', '<button class="btn primary" data-act="addcomm">+ Add a commission</button>');
+  return h;
+}
+function viewCommission() {
+  const c = ST.data.commissions.find(x => x.id === ST.open); if (!c) return backBtn('commissions', 'Commissions') + emptyBox('Not found', 'This commission may have been removed.');
+  const s = c.seekerId && seekerBy(c.seekerId), q = c.questId && questBy(c.questId);
+  let h = backBtn('commissions', 'Commissions');
+  h += '<article class="detail" data-lkey="comm:' + esc(c.id) + '"><div class="vhead-h"><div><span class="eyebrow">Commission</span><h2>' + esc(c.title) + '</h2></div>' + listenBtn('comm:' + c.id, c.title) + '</div>';
+  h += '<div class="stages" role="group" aria-label="Stage">' + cStages().map(x => '<button class="stage" data-act="cstage" data-id="' + esc(c.id) + '" data-stage="' + esc(x.id) + '" aria-pressed="' + ((c.stage || cStages()[0].id) === x.id) + '">' + esc(x.name) + '</button>').join('') + '</div>';
+  const facts = [['Maker or host', c.maker], ['For', s ? s.name : ''], ['Fee noted', c.fee], ['Due', fmtDay(c.due)]].filter(x => x[1]);
+  if (facts.length) h += '<dl class="facts">' + facts.map(x => '<dt>' + x[0] + '</dt><dd>' + esc(x[1]) + '</dd>').join('') + '</dl>';
+  if (q) h += '<p>From the quest <button class="linkbtn" data-act="quest" data-id="' + esc(q.id) + '">' + esc(q.title) + '</button></p>';
+  if (c.notes) h += '<h3>Notes</h3><p class="pre">' + esc(c.notes) + '</p>';
+  h += '</article><div class="row"><button class="btn" data-act="editcomm" data-id="' + esc(c.id) + '">Edit commission</button></div>';
+  return h;
+}
+function commForm(c, questId) {
+  const isNew = !c; c = c || { stage: cStages()[0].id, questId: questId || '' };
+  if (isNew && questId) { const q = questBy(questId); if (q) c = { ...c, title: q.title, seekerId: q.seekerId, fee: q.fee }; }
+  const people = [['', 'Nobody yet']].concat(ST.data.seekers.map(s => [s.id, s.name]));
+  const quests = [['', 'None']].concat(ST.data.quests.map(q => [q.id, q.title]));
+  dialog('<h2>' + (isNew ? 'Add a commission' : 'Edit commission') + '</h2>' + field('What is being made or arranged?', 'title', c.title, 'maxlength="200" required') +
+    '<div class="fgrid">' + field('Maker or host', 'maker', c.maker, 'maxlength="160"') + select('For', 'seekerId', people, c.seekerId || '') + '</div>' +
+    '<div class="fgrid">' + field('Fee noted', 'fee', c.fee, 'maxlength="120" placeholder="As agreed, in writing"') + field('Due', 'due', c.due, 'type="date"') + '</div>' +
+    '<div class="fgrid">' + select('Stage', 'stage', cStages().map(s => [s.id, s.name]), c.stage || cStages()[0].id) + select('From quest', 'questId', quests, c.questId || '') + '</div>' +
+    area('Notes', 'notes', c.notes, 3) + formBtns(isNew ? '' : 'comm:' + c.id), f => {
+      const title = val(f, 'title'); if (!title) { toast('Say what is being made or arranged.'); return false; }
+      const o = { title, maker: val(f, 'maker'), seekerId: val(f, 'seekerId'), fee: val(f, 'fee'), due: val(f, 'due'), stage: val(f, 'stage'), questId: val(f, 'questId'), notes: val(f, 'notes'), updatedAt: nowIso() };
+      if (isNew) { const nc = { id: uid('c'), ...o, log: [], createdAt: nowIso() }; ST.data.commissions.push(nc); commit(); go('commission', { open: nc.id }); }
+      else { if (o.stage !== c.stage) (c.log = c.log || []).push({ at: nowIso(), text: 'Moved to ' + stageName(cStages(), o.stage) }); Object.assign(c, o); commit(); }
+    });
+}
+
+/* ---------------- commissioners (researched organisations) ---------------- */
+async function loadComm() { if (ST.comm) return; try { ST.comm = await (await fetch('commissioners.json', { cache: 'no-cache' })).json(); } catch (e) { ST.comm = { groups: [], items: [] }; } render(); }
+function viewCommissioners() {
+  loadComm();
+  const c = ST.comm || { groups: [], items: [] };
+  let h = backBtn('more', 'More') + head('Commissioners', 'Who commissions this kind of work', 'Real organisations that arrange, fund or commission rare finds, craft, private places, locations and gatherings. Public contact routes only.', 'sc:commrs');
+  if (!ST.comm) return h + '<p class="muted">Loading…</p>';
+  let items = c.items; if (ST.kind) items = items.filter(x => x.group === ST.kind);
+  h += '<div class="chips"><button class="chip" data-act="kind" data-kind="" aria-pressed="' + (!ST.kind) + '">All <small>' + c.items.length + '</small></button>' + c.groups.map(g => '<button class="chip" data-act="kind" data-kind="' + g.id + '" aria-pressed="' + (ST.kind === g.id) + '">' + esc(g.name) + '</button>').join('') + '</div>';
+  for (const g of c.groups) {
+    const gi = items.filter(x => x.group === g.id); if (!gi.length) continue;
+    h += '<section class="block"><h3 class="group-h">' + esc(g.name) + '</h3><p class="muted small">' + esc(g.note) + '</p><div class="list">' + gi.map(x => item('commissioner', x.id, x.name, x.kind, ST.data.seekers.some(s => s.prospectId === x.id) ? pill('In People', 'ok') : '')).join('') + '</div></section>';
+  }
+  h += '<p class="fine">Checked against each organisation\'s own website, ' + esc(c.checked || '') + '.</p>';
+  return h;
+}
+function viewCommissioner() {
+  loadComm();
+  const x = ST.comm && ST.comm.items.find(i => i.id === ST.open); if (!x) return backBtn('commissioners', 'Commissioners') + '<p class="muted">Loading…</p>';
+  const added = ST.data.seekers.find(s => s.prospectId === x.id);
+  let h = backBtn('commissioners', 'Commissioners');
+  h += '<article class="detail" data-lkey="commr:' + esc(x.id) + '"><div class="vhead-h"><div><span class="eyebrow">' + esc((ST.comm.groups.find(g => g.id === x.group) || {}).name || '') + '</span><h2>' + esc(x.name) + '</h2></div>' + listenBtn('commr:' + x.id, x.name) + '</div>';
+  h += '<p class="meta">' + esc(x.kind) + '</p><h3>What they do</h3><p>' + esc(x.does) + '</p><h3>Why they might matter to you</h3><p>' + esc(x.why) + '</p>';
+  h += '<div class="row"><a class="btn" href="' + esc(x.website) + '" target="_blank" rel="noopener">Website</a>' + (x.contact && x.contact !== x.website ? '<a class="btn" href="' + esc(x.contact) + '" target="_blank" rel="noopener">' + esc(x.contactLabel || 'Contact') + '</a>' : '') + '</div>';
+  h += '<p class="sources fine">Sources: ' + (x.sources || []).map(s => '<a href="' + esc(s) + '" target="_blank" rel="noopener">' + esc(s.replace(/^https?:\/\/(www\.)?/, '').split('/')[0]) + '</a>').join(', ') + ' · checked ' + esc(ST.comm.checked) + '</p></article>';
+  h += added ? '<p><button class="btn" data-act="person" data-id="' + esc(added.id) + '">Open in People</button></p>' : '<button class="btn primary" data-act="addcommr" data-id="' + esc(x.id) + '">Add to People</button>';
+  return h;
+}
+
+/* ---------------- enquiries ---------------- */
+function viewEnquiries() {
+  let h = backBtn('more', 'More') + head('Enquiries', 'Notes from your enquiry page', 'Nothing joins your quests until you accept it.', 'sc:enq');
+  if (ST.inboxErr) h += '<p class="muted">' + esc(ST.inboxErr) + '</p>';
+  const items = ST.inbox || [];
+  if (!items.length) h += emptyBox('No enquiries waiting', 'When someone fills in your enquiry page, their note appears here.');
+  for (const s of items) {
+    h += '<article class="enq"><div class="block-h"><h3>' + esc(s.name || 'Someone') + '</h3><span class="fine">' + esc(String(s.receivedAt || '').slice(0, 10)) + '</span></div>';
+    h += '<p class="meta">' + esc(s.kind ? (ENQUIRY_WORDS[s.kind] || s.kind) : 'Earlier sign-up (before the enquiry page)') + '</p>';
+    const rows = [['Looking for or offering', s.trades], ['About them', s.background], ['Where', s.locations], ['Budget', s.budget], ['More', s.plans], ['Email', s.email], ['Phone', s.phone]].filter(x => x[1]);
+    h += '<dl class="facts">' + rows.map(x => '<dt>' + x[0] + '</dt><dd>' + esc(x[1]) + '</dd>').join('') + '</dl>';
+    h += '<div class="row"><button class="btn primary" data-act="approve" data-id="' + esc(s.id) + '">' + (s.kind ? 'Accept as a quest' : 'Move to earlier list') + '</button><button class="btn" data-act="decline" data-id="' + esc(s.id) + '">Decline</button></div></article>';
+  }
+  h += enquiryLinkCard();
+  return h;
+}
+async function decideEnquiry(id, approve) {
+  const s = (ST.inbox || []).find(x => x.id === id); if (!s) return;
+  const ok = approve ? true : await askConfirm('Decline this enquiry?', 'It will be deleted from the enquiries inbox.', 'Decline');
+  if (!ok) return;
+  if (ST.dirty) await push();
+  try {
+    const r = await fetch(SYNC_URL + '/intake/' + (approve ? 'approve' : 'decline'), { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-App-Key': KEY() }, body: JSON.stringify({ id }) });
+    if (!r.ok) throw new Error();
+    ST.inbox = ST.inbox.filter(x => x.id !== id);
+    if (approve) { await pull(true); toast(s.kind ? 'Added to your quests' : 'Moved to the earlier list');
+      if (s.kind && ['maker', 'host', 'patron'].includes(s.kind)) toast('Added as a quest. You can also add them to People.'); }
+    else toast('Enquiry declined');
+  } catch (e) { toast('That did not work. Try again.'); }
+  render();
+}
+
+/* ---------------- finds (from the atlas field notes) ---------------- */
+function viewFinds() {
+  const list = ST.data.discoveries.slice().sort((a, b) => (b.updatedAt || b.createdAt || '').localeCompare(a.updatedAt || a.createdAt || ''));
+  let h = backBtn('more', 'More') + head('Finds', 'What you have discovered', 'Field notes logged on The Curiosity Atlas appear here, so you can match them to quests.', 'sc:finds');
+  h += list.length ? '<div class="list">' + list.map(f => { const q = f.questId && questBy(f.questId); return '<div class="item static"><span class="item-main"><span class="item-t">' + esc(f.title) + '</span><span class="item-s">' + esc([f.town, f.country, q ? 'For: ' + q.title : ''].filter(Boolean).join(' · ')) + '</span></span>' + pill(DISC_STATUS[f.status] || 'Noted') + '</div>'; }).join('') + '</div>'
+    : emptyBox('No finds yet', 'Log finds in Field notes on the atlas, or tap “Log a find here” on a place.');
+  h += '<p style="margin-top:14px"><a class="btn" href="' + ATLAS_URL + '">Open The Curiosity Atlas</a></p>';
+  return h;
+}
+
+/* ---------------- playbook ---------------- */
+async function loadPlaybook() { try { PLAYBOOK = await (await fetch('playbook.json', { cache: 'no-cache' })).json(); } catch (e) { PLAYBOOK = { lines: [] }; } render(); }
+const tried = () => { try { return JSON.parse(localStorage.getItem(LS.tried) || '{}'); } catch (e) { return {}; } };
+function viewPlaybook() {
+  if (ST.view === 'pb' && ST.open) return viewPbLine();
+  const t = tried(), lines = PLAYBOOK.lines;
+  let h = backBtn('more', 'More') + head('Playbook', 'Ways to make a living by connecting', lines.length + ' lines of work built on discovery. The ones about bringing people together live here; the atlas holds the ones about finding and visiting.', 'sc:pb');
+  h += '<div class="progress-line"><b>' + lines.filter(l => t[l.id]).length + '</b> of ' + lines.length + ' tried</div>';
+  const order = lines.filter(l => l.site === 'seekers').concat(lines.filter(l => l.site !== 'seekers'));
+  const groups = [...new Set(order.map(l => l.group))];
+  for (const g of groups) {
+    const gl = order.filter(l => l.group === g); if (!gl.length) continue;
+    h += '<section class="block"><h3 class="group-h">' + esc(g) + '</h3><div class="list">' + gl.map(l => '<button class="item" data-act="pb" data-id="' + esc(l.id) + '"><span class="item-main"><span class="item-t">' + esc(l.name) + '</span><span class="item-s">' + esc(l.short) + '</span></span>' + (t[l.id] ? pill('Tried', 'ok') : '') + (l.site !== 'seekers' ? '<span class="fine">Atlas</span>' : '') + '<span class="chev" aria-hidden="true">›</span></button>').join('') + '</div></section>';
+  }
+  return h;
+}
+function viewPbLine() {
+  const l = PLAYBOOK.lines.find(x => x.id === ST.open); if (!l) return backBtn('playbook', 'Playbook');
+  const t = tried();
+  let h = backBtn('playbook', 'Playbook') + '<article class="detail pb"><span class="eyebrow">' + esc(l.group) + '</span><div class="vhead-h"><h2>' + esc(l.name) + '</h2>' + listenBtn('pb:' + l.id, l.name) + '</div><div data-lkey="pb:' + l.id + '"><p class="lede">' + esc(l.short) + '</p>';
+  for (const [k, label] of [['day', 'What a day looks like'], ['paid', 'How you get paid'], ['start', 'How to start this week'], ['say', 'What to say'], ['licence', 'Rules to check']]) if (l[k]) h += '<h3>' + label + '</h3><p' + (k === 'say' ? ' class="say"' : '') + '>' + esc(l[k]) + '</p>';
+  h += '</div><label class="switchrow"><input type="checkbox" class="switch" data-tried="' + esc(l.id) + '"' + (t[l.id] ? ' checked' : '') + '><span>I have tried this</span></label>';
+  if (l.site !== 'seekers') h += '<p class="fine">This line lives mainly in <a href="' + ATLAS_URL + '">The Curiosity Atlas</a>, beside the places to visit.</p>';
+  return h + '</article>';
+}
+
+/* ---------------- more ---------------- */
+function viewMore() {
+  const d = ST.data, waiting = (ST.inbox || []).length;
+  let h = head('More', 'The rest of the cabinet', 'Kept out of the way until you need it.', 'sc:more');
+  const rows = [
+    ['pairings', 'Pairings', 'Unlikely collaborations between two makers', d.pairings.length],
+    ['commissions', 'Commissions', 'Work in hand, with the fee noted', d.commissions.length],
+    ['commissioners', 'Commissioners', 'Organisations that commission this kind of work', ST.comm ? ST.comm.items.length : ''],
+    ['enquiries', 'Enquiries', 'Notes sent through your enquiry page', waiting || ''],
+    ['finds', 'Finds', 'Field notes logged on the atlas', d.discoveries.length],
+    ['playbook', 'Playbook', 'Lines of work, and how to start', PLAYBOOK.lines.length],
+  ];
+  h += '<div class="list">' + rows.map(r => item('go', '', r[1], r[2], r[3] !== '' ? pill(String(r[3])) : '').replace('data-id=""', 'data-view="' + r[0] + '"')).join('') + '</div>';
+  h += '<section class="block"><div class="block-h"><h3>Stage names</h3></div><p class="muted small">Rename the stages quests and commissions move through.</p><div class="row"><button class="btn small" data-act="stages" data-which="quest">Quest stages</button><button class="btn small" data-act="stages" data-which="commission">Commission stages</button></div></section>';
+  const old = ST.old;
+  if (old && ((old.buyers || []).length || (old.deals || []).length)) {
+    h += '<details class="block archive"><summary>Earlier buyer list (' + (old.buyers || []).length + ')</summary><p class="muted small">Kept from before the makeover, read only. Nothing here has been deleted.</p><ul class="log">' + (old.buyers || []).map(b => '<li>' + esc(b.name || 'Unnamed') + '</li>').join('') + '</ul></details>';
+  }
+  h += '<p class="fine">Shares its private cabinet with the field notes on <a href="' + ATLAS_URL + '">The Curiosity Atlas</a>. Same passphrase.</p>';
+  return h;
+}
+function stagesForm(which) {
+  const list = which === 'quest' ? qStages() : cStages();
+  dialog('<h2>' + (which === 'quest' ? 'Quest stages' : 'Commission stages') + '</h2><p class="muted small">One name per line, in order.</p>' + area('Stages', 'names', list.map(s => s.name).join('\n'), 6) + formBtns(''), f => {
+    const names = val(f, 'names').split('\n').map(s => s.trim()).filter(Boolean).slice(0, 20); if (!names.length) return false;
+    const next = names.map((n, i) => { const old = list.find(s => s.name === n) || list[i]; return { id: old && !names.slice(0, i).includes(old.name) ? old.id : uid('st'), name: n }; });
+    if (which === 'quest') ST.data.questStages = next; else ST.data.commissionStages = next;
+    commit();
+  });
+}
+
+/* ---------------- render ---------------- */
+function lockScreen() {
+  return '<section class="lock" data-lkey="sc:lock"><span class="empty-mark" aria-hidden="true"><svg viewBox="0 0 48 48"><rect x="11" y="21" width="26" height="19" rx="3"/><path d="M17 21v-6a7 7 0 0 1 14 0v6"/><circle cx="24" cy="30" r="2.5"/></svg></span><div class="vhead-h" style="justify-content:center"><h2>The cabinet is private</h2>' + listenBtn('sc:lock', 'private cabinet') + '</div><p class="lede">Quests, people, gatherings and commissions are kept behind your passphrase, the same one as The Curiosity Atlas.</p><form id="unlock" class="unlock"><label class="field"><span>Passphrase</span><input type="password" id="pass" autocomplete="current-password" required></label><p class="err" id="unlockerr" role="alert"></p><button class="btn primary" type="submit">Unlock</button></form></section>';
+}
+function render() {
+  const app = $('#app'), tabs = $('#tabs');
+  const unlocked = PREVIEW ? !!ST.data : !!KEY();
+  $('#btn-lock').hidden = !KEY() || PREVIEW;
+  if (!unlocked) { app.innerHTML = lockScreen(); tabs.hidden = true; paintState(); return; }
+  if (!ST.data) { app.innerHTML = '<p class="muted">Opening the cabinet…</p>'; return; }
+  tabs.hidden = false;
+  let h = '';
+  if (ST.conflict) h += '<div class="conflict"><b>Changed on another device.</b> Choose which version to keep.<div class="row"><button class="btn small" data-act="useother">Use the other version</button><button class="btn small" data-act="keepmine">Keep this one</button></div></div>';
+  const v = ST.view;
+  h += v === 'today' ? viewToday() : v === 'quests' ? viewQuests() : v === 'quest' ? viewQuest() : v === 'gatherings' ? viewGatherings() : v === 'gathering' ? viewGathering() : v === 'people' ? viewPeople() : v === 'person' ? viewPerson() : v === 'pairings' ? viewPairings() : v === 'pairing' ? viewPairing() : v === 'commissions' ? viewCommissions() : v === 'commission' ? viewCommission() : v === 'commissioners' ? viewCommissioners() : v === 'commissioner' ? viewCommissioner() : v === 'enquiries' ? viewEnquiries() : (v === 'playbook' || v === 'pb') ? viewPlaybook() : v === 'finds' ? viewFinds() : viewMore();
+  h += '<footer class="foot"><span>The Seekers\' Cabinet</span><a href="' + ATLAS_URL + '">The Curiosity Atlas ›</a></footer>';
+  app.innerHTML = h;
+  const top = PARENT[v] || v;
+  tabs.querySelectorAll('button').forEach(b => b.setAttribute('aria-current', b.dataset.view === top ? 'page' : 'false'));
+  const n = (ST.inbox || []).length, badge = $('#inbox-n'); if (badge) { badge.hidden = !n; badge.textContent = n; }
+  paintState(); Listen.refresh();
+}
+
+/* ---------------- events ---------------- */
+const find = (arr, id) => arr.find(x => x.id === id);
+document.addEventListener('click', async e => {
+  const del = e.target.closest('[data-del]');
+  if (del) {
+    e.preventDefault();
+    const [kind, id, sub] = del.dataset.del.split(':');
+    const labels = { quest: 'this quest', gath: 'this gathering', guest: 'this guest', person: 'this person', pair: 'this pairing', comm: 'this commission' };
+    if (!await askConfirm('Remove ' + labels[kind] + '?', 'This cannot be undone.', 'Remove')) return;
+    $('#dlg').close();
+    const d = ST.data;
+    if (kind === 'quest') { d.quests = d.quests.filter(x => x.id !== id); commit(); go('quests'); }
+    if (kind === 'gath') { d.gatherings = d.gatherings.filter(x => x.id !== id); commit(); go('gatherings'); }
+    if (kind === 'guest') { const g = find(d.gatherings, id); if (g) g.guests = (g.guests || []).filter(x => x.id !== sub); commit(); }
+    if (kind === 'person') { d.seekers = d.seekers.filter(x => x.id !== id); commit(); go('people'); }
+    if (kind === 'pair') { d.pairings = d.pairings.filter(x => x.id !== id); commit(); go('pairings'); }
+    if (kind === 'comm') { d.commissions = d.commissions.filter(x => x.id !== id); commit(); go('commissions'); }
+    return;
+  }
+  const t = e.target.closest('[data-act]'); if (!t || t.closest('dialog') && t.dataset.act !== 'x') { if (!t) return; }
+  const a = t.dataset.act, id = t.dataset.id, d = ST.data;
+  if (a === 'go') { ST.q = ''; ST.kind = ''; go(t.dataset.view); return; }
+  if (a === 'quest') return go('quest', { open: id });
+  if (a === 'gathering') return go('gathering', { open: id });
+  if (a === 'person') return go('person', { open: id });
+  if (a === 'pairing') return go('pairing', { open: id });
+  if (a === 'commission') return go('commission', { open: id });
+  if (a === 'commissioner') return go('commissioner', { open: id });
+  if (a === 'pb') return go('pb', { open: id });
+  if (a === 'filter') { ST.filter = t.dataset.f; render(); return; }
+  if (a === 'kind') { ST.kind = t.dataset.kind; render(); return; }
+  if (a === 'addquest') { questForm(null); if (t.dataset.seeker) { const s = $('#dlgform').elements.seekerId; if (s) s.value = t.dataset.seeker; } return; }
+  if (a === 'editquest') return questForm(questBy(id));
+  if (a === 'qstage') { const q = questBy(id); if (q && q.stage !== t.dataset.stage) { (q.log = q.log || []).push({ at: nowIso(), text: 'Moved to ' + stageName(qStages(), t.dataset.stage) }); q.stage = t.dataset.stage; q.updatedAt = nowIso(); commit(); } return; }
+  if (a === 'addgath') return gathForm(null);
+  if (a === 'editgath') return gathForm(find(d.gatherings, id));
+  if (a === 'addguest') return guestForm(find(d.gatherings, id), null);
+  if (a === 'editguest') { const g = find(d.gatherings, id); return guestForm(g, find(g.guests || [], t.dataset.guest)); }
+  if (a === 'addperson') return personForm(null);
+  if (a === 'editperson') return personForm(seekerBy(id));
+  if (a === 'addpair') return pairForm(null);
+  if (a === 'editpair') return pairForm(find(d.pairings, id));
+  if (a === 'pstatus') { const p = find(d.pairings, id); if (p) { p.status = t.dataset.stage; p.updatedAt = nowIso(); commit(); } return; }
+  if (a === 'addcomm') return commForm(null, t.dataset.quest);
+  if (a === 'editcomm') return commForm(find(d.commissions, id));
+  if (a === 'cstage') { const c = find(d.commissions, id); if (c && c.stage !== t.dataset.stage) { (c.log = c.log || []).push({ at: nowIso(), text: 'Moved to ' + stageName(cStages(), t.dataset.stage) }); c.stage = t.dataset.stage; c.updatedAt = nowIso(); commit(); } return; }
+  if (a === 'addcommr') {
+    const x = ST.comm && ST.comm.items.find(i => i.id === id); if (!x) return;
+    return personForm(null, { name: x.name, kind: 'organisation', org: x.kind, interests: x.why, website: x.website, contact: x.contact && x.contact !== x.website ? x.contact : '', prospectId: x.id });
+  }
+  if (a === 'approve') return decideEnquiry(id, true);
+  if (a === 'decline') return decideEnquiry(id, false);
+  if (a === 'stages') return stagesForm(t.dataset.which);
+  if (a === 'copylink') { try { await navigator.clipboard.writeText(ENQUIRY_URL); toast('Link copied'); } catch (x) { toast(ENQUIRY_URL); } return; }
+  if (a === 'useother') { ST.data = ST.conflict.data; ST.rev = ST.conflict.rev; ST.dirty = false; ST.conflict = null; saveLocal(); render(); return; }
+  if (a === 'keepmine') { ST.rev = ST.conflict.rev; ST.conflict = null; commit(); return; }
 });
 document.addEventListener('change', e => {
-  const f = e.target.closest('[data-funds]'); if (f) { const b = buyerBy(f.dataset.funds); if (b) { b.fundsChecked = f.checked; b.updatedAt = nowIso(); addLog(b, f.checked ? 'Funds checked' : 'Funds marked not checked'); commit(); } }
+  const t = e.target;
+  if (t.matches('[data-guest-ok]')) { const g = find(ST.data.gatherings, t.dataset.id); const x = g && find(g.guests || [], t.dataset.guestOk); if (x) { x.confirmed = t.checked; commit(); } }
+  if (t.matches('[data-tried]')) { const s = tried(); if (t.checked) s[t.dataset.tried] = 1; else delete s[t.dataset.tried]; try { localStorage.setItem(LS.tried, JSON.stringify(s)); } catch (x) { } }
 });
-document.addEventListener('input', e => {
-  if (e.target.id === 'q') { ST.q = e.target.value; render(); }
-  if (e.target.id === 'pq') { ST.pq = e.target.value; render(); }
-});
+document.addEventListener('input', e => { if (e.target.id === 'q') { ST.q = e.target.value; const pos = e.target.selectionStart; render(); const q = $('#q'); if (q) { q.focus(); q.setSelectionRange(pos, pos); } } });
 document.addEventListener('submit', async e => {
   if (e.target.id !== 'unlock') return;
   e.preventDefault(); const k = $('#pass').value.trim(); if (!k) return;
@@ -551,17 +670,19 @@ document.addEventListener('submit', async e => {
     const r = await fetch(SYNC_URL + '/check', { headers: { 'X-App-Key': k } });
     if (r.status === 401) { err.textContent = 'That passphrase did not work.'; return; }
     if (!r.ok) throw new Error();
-    localStorage.setItem(LS.key, k); ST.loaded = false; await load(true); loadSellers(); loadInbox();
+    localStorage.setItem(LS.key, k); loadLocal(); await pull(true); loadInbox(); loadOld();
   } catch (x) { err.textContent = 'Could not check the passphrase. Are you online?'; }
 });
-$('#btn-lock').onclick = async () => { const ok = await askConfirm('Lock this workspace?', 'Your buyers stay saved privately. You will need the passphrase to open them again on this device.', 'Lock', false); if (!ok) return; forgetLocal(); Listen.stop(); render(); };
-$('#tabs').hidden = true;
-window.addEventListener('popstate', () => { const v = location.hash.slice(1); if (['today', 'pipeline', 'prospects', 'inbox'].includes(v)) { ST.view = v; render(); } else if (v.startsWith('buyer=')) { ST.view = 'buyer'; ST.open = v.slice(6); render(); } });
-addEventListener('online', () => { if (ST.dirty) push(); else if (ST.loaded) load(true); });
-document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && ST.loaded && !ST.dirty && !(document.activeElement && /INPUT|TEXTAREA/.test(document.activeElement.tagName))) { load(true); loadInbox(); } });
+$('#btn-lock').onclick = async () => { if (!await askConfirm('Lock the cabinet?', 'Everything stays saved privately. You will need the passphrase to open it again on this device.', 'Lock', false)) return; try { localStorage.removeItem(LS.key); localStorage.removeItem(LS.cab); } catch (e) { } ST.data = null; Listen.stop(); render(); };
+$('#tabs').addEventListener('click', e => { const b = e.target.closest('[data-view]'); if (b) { ST.q = ''; ST.kind = ''; go(b.dataset.view); } });
+window.addEventListener('popstate', () => { readHash(); render(); });
+addEventListener('online', () => { if (ST.dirty) push(); else pull(); });
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && KEY() && !(document.activeElement && /INPUT|TEXTAREA/.test(document.activeElement.tagName))) { pull(); loadInbox(); } });
+addEventListener('storage', e => { if (e.key === LS.key && !e.newValue) { ST.data = null; render(); } });
 
 (function start() {
-  const h = location.hash.slice(1); if (['pipeline', 'prospects', 'inbox'].includes(h)) ST.view = h;
-  loadPublic();
-  if (KEY()) { load(true); loadSellers(); loadInbox(); } else render();
+  readHash();
+  loadPlaybook();
+  if (PREVIEW) { ST.data = normCab(null); render(); return; }
+  if (KEY()) { loadLocal(); render(); pull(); loadInbox(); loadOld(); } else render();
 })();
